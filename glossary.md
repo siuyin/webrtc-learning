@@ -129,6 +129,13 @@ A possible transport address for a peer, carried in SDP as an `a=candidate:…`
 line. Contains IP, port, transport protocol (TCP/UDP), candidate type, and
 foundation. Collected during ICE gathering.
 
+### `icecandidate` event
+Fired on `RTCPeerConnection` each time a new ICE candidate is gathered;
+`event.candidate === null` (end-of-candidates) together with
+`iceGatheringState === "complete"` signals the local description is final.
+In `01-browser-hello` each event updates the textarea and hint so you can
+watch candidates arrive in real time. *See: 01-browser-hello.*
+
 ### Candidate types
 - **host** — local LAN address (e.g. `192.168.1.42`).
 - **srflx** — server reflexive: public IP/port learned from STUN.

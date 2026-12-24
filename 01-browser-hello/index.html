@@ -42,6 +42,24 @@ body {
         .status {
           font-weight: bold;
         }
+
+        .hint {
+          margin: 6px 0 0;
+          padding: 6px 10px;
+          border-radius: 4px;
+          font-size: 0.875em;
+        }
+        .hint.waiting {
+          background: #fff8e1;
+          color: #5d4037;
+          border: 1px solid #ffe082;
+        }
+        .hint.ready {
+          background: #e8f5e9;
+          color: #1b5e20;
+          border: 1px solid #81c784;
+          font-weight: bold;
+        }
     </style>
   </head>
   <body>
@@ -52,11 +70,13 @@ body {
     <h2>1. Create an offer (Peer A)</h2>
     <button id="createOffer">Create Offer</button>
     <textarea id="localOffer" placeholder="Local offer appears here"></textarea>
+    <p id="localOfferHint" class="hint waiting">Click Create Offer, then wait for “Gathering complete” before copying.</p>
 
     <h2>2. Accept an offer (Peer B)</h2>
     <textarea id="remoteOffer" placeholder="Paste Peer A's offer here"></textarea>
     <button id="acceptOffer">Accept Offer</button>
     <textarea id="localAnswer" placeholder="Local answer appears here"></textarea>
+    <p id="localAnswerHint" class="hint waiting">Click Accept Offer, then wait for “Gathering complete” before copying.</p>
 
     <h2>3. Complete connection (Peer A)</h2>
     <textarea id="remoteAnswer" placeholder="Paste Peer B's answer here"></textarea>
