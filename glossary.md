@@ -27,6 +27,11 @@ direct path exists. WebRTC does not define a signaling protocol — any channel
 (WebSocket, HTTP POST, email, copy-paste) works as long as both peers receive
 the other's descriptions.
 
+`02-signaling-go` implements one in Go: `/ws?room=…` broadcasts
+`offer` / `answer` / `candidate` JSON to other peers in the same room, and
+serves the static UI at `http://localhost:8080/`. *See:
+[02-signaling-go](./02-signaling-go).*
+
 ### Secure context
 A browser execution environment required for WebRTC APIs: `https://` origins
 plus `http://localhost`. In chapter `01-browser-hello` you run a local HTTP
@@ -41,6 +46,12 @@ The SDP negotiation dance:
 4. Peer A sets the answer as remote description.
 After this, both peers agree on codecs, transport parameters, and media
 sections.
+
+`01-browser-hello` performs this manually via copy-paste between tabs.
+`02-signaling-go` automates the same exchange over WebSocket through the Go
+signaling server, including trickle ICE candidates sent as they arrive. *See:
+[01-browser-hello](./01-browser-hello),
+[02-signaling-go](./02-signaling-go).*
 
 ---
 
@@ -70,12 +81,17 @@ compatible with the offer's media sections and codecs.
 
 ### `setLocalDescription()`
 Applies a locally generated description (offer or answer) to the
-`PeerConnection` and kicks off ICE gathering for that description.
+`PeerConnection` and kicks off ICE gathering for that description. Called on
+both sides during negotiation; *see:
+[01-browser-hello](./01-browser-hello),
+[02-signaling-go](./02-signaling-go).*
 
 ### `setRemoteDescription()`
 Applies a description received from the remote peer (offer or answer) to the
 `PeerConnection`. This tells the local side what the remote side can do and
-prepares ICE connectivity checks.
+prepares ICE connectivity checks; *see:
+[01-browser-hello](./01-browser-hello),
+[02-signaling-go](./02-signaling-go).*
 
 ### m-line (media section)
 A line in SDP beginning with `m=` that describes a single media stream — its
@@ -87,13 +103,53 @@ A full-duplex TCP connection from a browser to a server, commonly used as the
 signaling channel so the server can push offers/answers/candidates to peers
 without polling.
 
+`02-signaling-go` opens `ws://<host>/ws?room=<room>` in `static/app.js`,
+sends `{ type, data }` JSON messages, and handles `onopen/onmessage/onclose/onerror`.
+The Go side routes on `/ws`, validates the room parameter, and broadcasts to
+peers in the same room. *See: [02-signaling-go](./02-signaling-go).*
+
 ### Trickle ICE vs. non-trickle ICE
 - **Non-trickle:** Wait until all ICE candidates are gathered, then send the
   complete SDP (with all `a=candidate` lines) in one message. Chapter
-  `01-browser-hello` does this via `waitForIceGathering()`.
+  `01-browser-hello` does this via `watchIceGathering()`: the textarea fills
+  only after the green **“Gathering complete”** hint appears, then is copied
+  by hand. *See: [01-browser-hello](./01-browser-hello).*
 - **Trickle:** Send the initial SDP without candidates, then send each ICE
   candidate individually as it is discovered. Faster connection setup but more
-  signaling messages.
+  signaling messages. `02-signaling-go` does this: `pc.onicecandidate` sends
+  `{ type: "candidate", data: event.candidate.toJSON() }` over the WebSocket
+  immediately, and candidates arriving before the remote description are
+  queued in `pendingCandidates`. *See: [02-signaling-go](./02-signaling-go).*
+
+### `addIceCandidate()`
+Applies a remote ICE candidate (carrying an `a=candidate:` line) to the
+`PeerConnection`. If `remoteDescription` is not yet set, the candidate must be
+buffered until it is. *See: [02-signaling-go](./02-signaling-go).*
+
+### `RTCIceCandidate` / `candidate.toJSON()`
+The type of an ICE candidate object produced by `pc.onicecandidate`.
+`candidate.toJSON()` serializes it (`candidate`, `sdpMid`, `sdpMLineIndex`,
+`usernameFragment`) into a form safe to send over signaling; the receiver
+passes the parsed object to `addIceCandidate()`. *See:
+[02-signaling-go](./02-signaling-go).*
+
+### Signaling room
+A server-side grouping key (in `02-signaling-go`, the `?room=<room>` query
+parameter). The hub broadcasts `offer`, `answer`, and `candidate` messages only
+to other clients in the same room, so multiple independent WebRTC pairs can
+share one signaling server. *See: [02-signaling-go](./02-signaling-go).*
+
+### Candidate queueing (`pendingCandidates`)
+Pattern for handling ICE candidates that arrive before `setRemoteDescription()`
+has been called: store them in a queue, then drain with `addIceCandidate()`
+once negotiation begins (`processPendingCandidates()` in `02-signaling-go`).
+*See: [02-signaling-go](./02-signaling-go).*
+
+### Signaling server events
+Application-level messages sent by the Go signaling server to coordinate peers
+— `joined`, `peer-joined`, `peer-present`, and `peer-left` — distinct from the
+`offer` / `answer` / `candidate` messages they relay between clients. *See:
+[02-signaling-go](./02-signaling-go).*
 
 ---
 
@@ -129,12 +185,21 @@ A possible transport address for a peer, carried in SDP as an `a=candidate:…`
 line. Contains IP, port, transport protocol (TCP/UDP), candidate type, and
 foundation. Collected during ICE gathering.
 
+`02-signaling-go` serializes each gathered candidate with
+`event.candidate.toJSON()`, sends it as `{ type: "candidate", data: … }` over
+the WebSocket, and calls `addIceCandidate(msg.data)` on receipt — directly
+or via `pendingCandidates` if the remote description is not set yet. *See:
+[02-signaling-go](./02-signaling-go).*
+
 ### `icecandidate` event
 Fired on `RTCPeerConnection` each time a new ICE candidate is gathered;
 `event.candidate === null` (end-of-candidates) together with
 `iceGatheringState === "complete"` signals the local description is final.
 In `01-browser-hello` each event updates the textarea and hint so you can
-watch candidates arrive in real time. *See: 01-browser-hello.*
+watch candidates arrive in real time; in `02-signaling-go` each event relays
+the candidate over WebSocket immediately. *See:
+[01-browser-hello](./01-browser-hello),
+[02-signaling-go](./02-signaling-go).*
 
 ### Candidate types
 - **host** — local LAN address (e.g. `192.168.1.42`).
@@ -167,7 +232,10 @@ inject or hijack checks.
 A bidirectional, arbitrary-data channel over WebRTC (built on SCTP over DTLS).
 Reliable or unreliable, ordered or unordered. Created with
 `pc.createDataChannel("label")`; the remote peer receives it via
-`pc.ondatachannel`.
+`pc.ondatachannel`. Both `01-browser-hello` and `02-signaling-go` create a
+`chat` DataChannel for exchanging text messages. *See:
+[01-browser-hello](./01-browser-hello),
+[02-signaling-go](./02-signaling-go).*
 
 ### MediaStream and MediaStreamTrack
 A `MediaStream` is a group of `MediaStreamTrack`s (audio or video). Tracks are
@@ -210,7 +278,11 @@ answer dance, returns to `stable` once complete.
 ### `iceGatheringState`
 Tracks ICE candidate gathering: `new`, `gathering`, `complete`. In
 `01-browser-hello` the `onicegatheringstatechange` handler logs these and
-`waitForIceGathering()` waits for `complete`.
+`watchIceGathering()` waits for `complete`; `02-signaling-go` does not wait
+for `complete` before sending the SDP — candidates are trickled immediately
+instead. *See:
+[01-browser-hello](./01-browser-hello),
+[02-signaling-go](./02-signaling-go).*
 
 ### `iceConnectionState`
 Tracks the ICE connectivity check progress: `new`, `checking`, `connected`,
@@ -220,7 +292,11 @@ candidate pair was found; `completed` means all checks finished.
 ### `connectionState`
 Aggregate `PeerConnection` state combining signaling and ICE: `new`,
 `connecting`, `connected`, `disconnected`, `failed`, `closed`. The
-`onconnectionstatechange` handler in `01-browser-hello` logs transitions.
+`onconnectionstatechange` handler in `01-browser-hello` logs transitions;
+`02-signaling-go` updates the `rtcStatus` span and logs transitions as well.
+*See:
+[01-browser-hello](./01-browser-hello),
+[02-signaling-go](./02-signaling-go).*
 
 ---
 
