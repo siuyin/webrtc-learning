@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>WebRTC Hello World</title>
+    <style>
+body {
+  font-family: sans-serif;
+  max-width: 800px;
+  margin: 40px auto;
+  padding: 0 20px;
+}
+
+        textarea {
+          width: 100%;
+          box-sizing: border-box;
+          min-height: 100px;
+          margin: 8px 0;
+          font-family: monospace;
+        }
+
+        input {
+          padding: 8px;
+          width: 70%;
+        }
+
+        button {
+          padding: 8px 14px;
+          margin: 4px;
+          cursor: pointer;
+        }
+
+        #log {
+          background: #eee;
+          padding: 12px;
+          min-height: 100px;
+          white-space: pre-wrap;
+          overflow-wrap: anywhere;
+        }
+
+        .status {
+          font-weight: bold;
+        }
+    </style>
+  </head>
+  <body>
+    <h1>WebRTC Hello World</h1>
+
+    <p>Status: <span id="status" class="status">Disconnected</span></p>
+
+    <h2>1. Create an offer (Peer A)</h2>
+    <button id="createOffer">Create Offer</button>
+    <textarea id="localOffer" placeholder="Local offer appears here"></textarea>
+
+    <h2>2. Accept an offer (Peer B)</h2>
+    <textarea id="remoteOffer" placeholder="Paste Peer A's offer here"></textarea>
+    <button id="acceptOffer">Accept Offer</button>
+    <textarea id="localAnswer" placeholder="Local answer appears here"></textarea>
+
+    <h2>3. Complete connection (Peer A)</h2>
+    <textarea id="remoteAnswer" placeholder="Paste Peer B's answer here"></textarea>
+    <button id="acceptAnswer">Accept Answer</button>
+
+    <h2>4. Exchange messages</h2>
+    <input id="message" placeholder="Type a message">
+    <button id="sendMessage">Send</button>
+
+    <h2>Activity log</h2>
+    <pre id="log"></pre>
+
+    <script src="app.js"></script>
+  </body>
+</html>
+
