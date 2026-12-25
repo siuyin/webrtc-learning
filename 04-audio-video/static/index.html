@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>WebRTC Audio/Video Call</title>
+    <style>
+body {
+  font-family: sans-serif;
+  margin: 30px;
+}
+
+        .videos {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 20px;
+        }
+
+        video {
+          width: 400px;
+          max-width: 100%;
+          background: #222;
+          border-radius: 8px;
+        }
+
+        button {
+          margin: 10px 5px 10px 0;
+          padding: 10px 16px;
+        }
+
+        #status {
+          margin-top: 15px;
+          font-weight: bold;
+        }
+    </style>
+  </head>
+  <body>
+    <h1>WebRTC Audio/Video Call</h1>
+
+    <p>
+    Room:
+    <input id="roomInput" value="demo">
+    </p>
+
+    <button id="connectButton">Connect</button>
+    <button id="startButton" disabled>Start Camera</button>
+    <button id="hangupButton" disabled>Hang Up</button>
+
+    <p id="status">Disconnected</p>
+
+    <div class="videos">
+      <div>
+        <h3>Local Video</h3>
+        <video id="localVideo" autoplay muted playsinline></video>
+      </div>
+
+      <div>
+        <h3>Remote Video</h3>
+        <video id="remoteVideo" autoplay playsinline></video>
+      </div>
+    </div>
+
+    <script src="app.js"></script>
+  </body>
+</html>
+

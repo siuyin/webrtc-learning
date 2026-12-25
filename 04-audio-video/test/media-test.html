@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <title>WebRTC Media Test</title>
+  </head>
+  <body>
+    <h2>Local camera and microphone</h2>
+
+    <video id="localVideo"
+           autoplay
+           muted
+           playsinline
+           width="640">
+    </video>
+
+    <p id="status">Waiting...</p>
+
+    <button id="startButton">Start camera</button>
+    <button id="stopButton">Stop camera</button>
+
+    <script>
+      let localStream;
+
+      const video = document.getElementById("localVideo");
+      const status = document.getElementById("status");
+
+      document.getElementById("startButton").onclick = async () => {
+        try {
+          localStream = await navigator.mediaDevices.getUserMedia({
+            audio: true,
+            video: true
+          });
+
+          video.srcObject = localStream;
+          status.textContent = "Camera and microphone active";
+        } catch (error) {
+          status.textContent = error.message;
+        }
+      };
+
+      document.getElementById("stopButton").onclick = () => {
+        if (localStream) {
+          localStream.getTracks().forEach(track => track.stop());
+          video.srcObject = null;
+          status.textContent = "Media stopped";
+        }
+      };
+    </script>
+  </body>
+</html>
