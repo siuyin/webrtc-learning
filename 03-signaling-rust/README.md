@@ -148,24 +148,16 @@ Unlike `01-browser-hello`, where you copy-paste SDP blobs between tabs by hand, 
 - **Trickle ICE.** As soon as `pc.onicecandidate` fires, the local tab sends `{ type: "candidate", data: event.candidate.toJSON() }` to the server. Candidates are relayed immediately rather than waiting for ICE gathering to finish — this is the real trickle-ICE example (01 still waits for “Gathering complete” before copying).
 - **Candidate queueing.** A remote candidate can arrive before `pc.remoteDescription` is set. Incoming candidates are queued in `pendingCandidates`, and `processPendingCandidates()` drains them right after `setRemoteDescription(offer/answer)` completes.
 
-## Code flow in src/main.rs
+## Code flow
 
-| Component | Lines | Purpose |
-|---|---|---|
-| `ClientId`, `ClientSender`, `RoomClients`, `Rooms` | 29–32 | Readable type aliases for `u64`, `mpsc::UnboundedSender<String>`, the per-room client map, and the rooms map |
-| `Hub` | 34–37 | `Mutex<Rooms>` over rooms map + `AtomicU64` client id counter |
-| `Hub::new` | 38–43 | Constructor: empty rooms, id starting at 1 |
-| `Hub::next_id` | 45–47 | Allocate the next `ClientId` (relaxed atomic) |
-| `Hub::add` | 49–60 | Insert client into its room; return number of peers |
-| `Hub::remove` | 62–74 | Remove client; drop the room entry when empty |
-| `Hub::recipients` | 76–90 | Snapshot recipient senders (room members except `sender_id`) under the lock, released on return |
-| `Hub::broadcast` | 92–101 | Clone recipients under the lock via `recipients`, then send outside the lock, skipping `sender_id` |
-| `Hub::send_event` | 103–111 | Send `{"type": event}` to one client |
-| `Signal`, `Flow`, `classify_signal`, `handle_incoming` | 142–201 | Classify a JSON frame (`Relay`/`Unsupported`) and handle one incoming WebSocket frame, returning `Flow::Continue` or `Flow::Stop` |
-| `ConnectParams` | 117–120 | Deserialize `?room=<room>` query |
-| `websocket_handler` | 126–134 | Validate room length (1–64 bytes, else HTTP 400); upgrade WebSocket |
-| `handle_socket` | 203–256 | Register client, send `joined`/`peer-present`/`peer-joined`, `tokio::select!` loop over incoming frames and outgoing channel, cleanup + `peer-left` |
-| `main` | 306–318 | Router (`/ws`, `static_handler` fallback serving embedded assets), bind `0.0.0.0:8080`, serve |
+| Module | Purpose |
+|---|---|
+| `src/lib.rs` | Module declarations: `hub`, `signal`, `web`, `assets`. |
+| `src/hub.rs` | In-memory signaling hub: `ClientId`, `Sender`, `Rooms` type aliases; `Hub` with `add`/`remove`/`recipients`/`broadcast`/`send_event`. Room-scoped relay, skipping the sender. |
+| `src/signal.rs` | `Signal`, `Flow`, `classify()`, `handle_frame()`: classify JSON frames (`Relay` for `offer`/`answer`/`candidate`, `Unsupported` otherwise) and handle one incoming WebSocket frame. |
+| `src/web.rs` | `ConnectParams`, `validate_room()`, `websocket_handler()`, `handle_socket()`, `app()`: HTTP/WebSocket layer; room validation (1–64 bytes, else 400), client lifecycle, read/write select loop, router build. |
+| `src/assets.rs` | Embedded static assets (`include_dir!("static")`), `content_type()`, `static_handler()` serving `index.html` fallback and 404s. |
+| `src/main.rs` | Entry point: build `Hub`, build `app`, bind `0.0.0.0:8080`, serve. (~15 lines; no protocol logic). |
 
 Every client gets its own writer task: outgoing messages are pushed into an `mpsc::unbounded_channel` by `broadcast`/`send_event`, and a single task drains it onto the split WebSocket sender half, so no locking is needed around WS writes.
 

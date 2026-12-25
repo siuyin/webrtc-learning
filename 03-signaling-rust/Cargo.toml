@@ -13,4 +13,6 @@ futures-util = "0.3"
 
 [dev-dependencies]
 http-body-util = "0.1"
+http = "1"
+tower = "0.5"
 
