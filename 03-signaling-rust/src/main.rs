@@ -72,22 +72,26 @@ impl Hub {
         }
     }
 
+    // Snapshot the senders of every client in the room except `sender_id`.
+    fn recipients(&self, room: &str, sender_id: ClientId) -> Vec<ClientSender> {
+        let rooms = self.rooms.lock().unwrap();
+
+        let mut recipients = Vec::new();
+        if let Some(clients) = rooms.get(room) {
+            for (id, tx) in clients {
+                if *id != sender_id {
+                    recipients.push(tx.clone());
+                }
+            }
+        }
+        recipients
+    }
+
     // Forward a message to every other client in the room.
     fn broadcast(&self, room: &str, sender_id: ClientId, message: String) {
-        let recipients = {
-            let rooms = self.rooms.lock().unwrap();
-
-            rooms
-                .get(room)
-                .map(|clients| {
-                    clients
-                        .iter()
-                        .filter(|(id, _)| **id != sender_id)
-                        .map(|(_, tx)| tx.clone())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        };
+        // Senders are captured while locked; the lock is released when
+        // `recipients` returns.
+        let recipients = self.recipients(room, sender_id);
 
         // No mutex is held while sending messages.
         for tx in recipients {
@@ -406,6 +410,38 @@ mod tests {
         assert_eq!(rx_b.try_recv(), Ok("hello".to_string()));
         assert!(rx_a.try_recv().is_err());
         assert!(rx_c.try_recv().is_err());
+    }
+
+    #[test]
+    fn broadcast_reaches_all_other_clients_in_room() {
+        let hub = Hub::new();
+        let id_a: ClientId = hub.next_id();
+        let id_b: ClientId = hub.next_id();
+        let id_c: ClientId = hub.next_id();
+        let (tx_a, mut rx_a) = mpsc::unbounded_channel::<String>();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel::<String>();
+        let (tx_c, mut rx_c) = mpsc::unbounded_channel::<String>();
+        hub.add("room-a", id_a, tx_a);
+        hub.add("room-a", id_b, tx_b);
+        hub.add("room-a", id_c, tx_c);
+
+        hub.broadcast("room-a", id_a, "hello".to_string());
+
+        assert_eq!(rx_b.try_recv(), Ok("hello".to_string()));
+        assert_eq!(rx_c.try_recv(), Ok("hello".to_string()));
+        assert!(rx_a.try_recv().is_err());
+    }
+
+    #[test]
+    fn broadcast_to_room_with_no_clients_is_noop() {
+        let hub = Hub::new();
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        // Client is in a different room; "empty-room" has no members.
+        hub.add("other-room", hub.next_id(), tx);
+
+        hub.broadcast("empty-room", 1, "hello".to_string());
+
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

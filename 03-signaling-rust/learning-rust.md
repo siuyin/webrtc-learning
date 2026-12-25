@@ -14,11 +14,11 @@ source. Sections follow the file top to bottom.
 1. [Rust for Go programmers — mental model](#1-rust-for-go-programmers-mental-model)
 2. [Lines 1–23 — imports](#2-lines-1-23-imports)
 3. [Lines 29–37 — type aliases and `struct Hub`](#3-lines-29-37-type-aliases-and-struct-hub)
-4. [Lines 39–107 — `impl Hub` (all six methods)](#4-lines-39-107-impl-hub-all-six-methods)
-5. [Lines 113–116 — `ConnectParams`](#5-lines-113-116-connectparams)
-6. [Lines 118–130 — `websocket_handler`](#6-lines-118-130-websocket_handler)
-7. [Lines 136–241 — `handle_socket`](#7-lines-136-241-handle_socket)
-8. [Lines 290–304 — `main`](#8-lines-290-304-main)
+4. [Lines 39–111 — `impl Hub` (all six methods plus `recipients`)](#4-lines-39-111-impl-hub-all-six-methods-plus-recipients)
+5. [Lines 117–120 — `ConnectParams`](#5-lines-117-120-connectparams)
+6. [Lines 122–134 — `websocket_handler`](#6-lines-122-134-websocket_handler)
+7. [Lines 140–245 — `handle_socket`](#7-lines-140-245-handle_socket)
+8. [Lines 294–308 — `main`](#8-lines-294-308-main)
 9. [Ownership map: one message end to end](#9-ownership-map-one-message-end-to-end)
 10. [Error handling in this file](#10-error-handling-in-this-file)
 11. [Quick syntax reference](#11-quick-syntax-reference)
@@ -140,7 +140,7 @@ and the lock guard is automatically released when it goes out of scope
 
 ---
 
-## 4. Lines 39–107 — `impl Hub` (all six methods)
+## 4. Lines 39–111 — `impl Hub` (all six methods plus `recipients`)
 
 ### 4a. Lines 40–45 — `Hub::new`
 
@@ -223,7 +223,7 @@ Rust `&str` is a view, so ownership must be established for storage.
 
 ---
 
-### 4d. Lines 62–73 — `Hub::remove`
+### 4d. Lines 62–74 — `Hub::remove`
 
 ```rust
     fn remove(&self, room: &str, id: ClientId) {
@@ -241,10 +241,10 @@ Rust `&str` is a view, so ownership must be established for storage.
 
 | Line | Code | What it means | Go comparison |
 |---|---|---|---|
-| 63 | `let mut rooms = ...lock().unwrap()` | Same lock pattern as `add`. | `h.mu.Lock()` / `defer Unlock()` |
-| 64 | `if let Some(clients) = rooms.get_mut(room)` | `get_mut` returns `Option<&mut RoomClients>`. `if let Some` destructures: only enters the body if present, binding `clients`. | `if clients, ok := h.rooms[room]; ok { ... }` |
-| 65 | `clients.remove(&id)` | Remove entry by id. `&id` borrows id for the lookup. | `delete(clients, id)` |
-| 67–69 | `if clients.is_empty() { rooms.remove(room); }` | Drop the outer room entry when no clients remain. | `if len(clients) == 0 { delete(h.rooms, room) }` |
+| 64 | `let mut rooms = ...lock().unwrap()` | Same lock pattern as `add`. | `h.mu.Lock()` / `defer Unlock()` |
+| 65 | `if let Some(clients) = rooms.get_mut(room)` | `get_mut` returns `Option<&mut RoomClients>`. `if let Some` destructures: only enters the body if present, binding `clients`. | `if clients, ok := h.rooms[room]; ok { ... }` |
+| 66 | `clients.remove(&id)` | Remove entry by id. `&id` borrows id for the lookup. | `delete(clients, id)` |
+| 68–70 | `if clients.is_empty() { rooms.remove(room); }` | Drop the outer room entry when no clients remain. | `if len(clients) == 0 { delete(h.rooms, room) }` |
 
 `if let` is Rust's compact form of Go's comma-ok idiom: handle the `Some`
 case inline, ignore the `None` case.
@@ -253,22 +253,33 @@ case inline, ignore the `None` case.
 
 ### 4e. Lines 75–96 — `Hub::broadcast`
 
-```rust
-    fn broadcast(&self, room: &str, sender_id: ClientId, message: String) {
-        let recipients = {
-            let rooms = self.rooms.lock().unwrap();
+### 4e. Lines 76–101 — `Hub::recipients` and `Hub::broadcast`
 
-            rooms
-                .get(room)
-                .map(|clients| {
-                    clients
-                        .iter()
-                        .filter(|(id, _)| **id != sender_id)
-                        .map(|(_, tx)| tx.clone())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        };
+`broadcast` is split into two small pieces so each one does a single,
+obvious thing: `recipients` snapshots the senders while holding the lock,
+and `broadcast` sends outside the lock.
+
+```rust
+    // Snapshot the senders of every client in the room except `sender_id`.
+    fn recipients(&self, room: &str, sender_id: ClientId) -> Vec<ClientSender> {
+        let rooms = self.rooms.lock().unwrap();
+
+        let mut recipients = Vec::new();
+        if let Some(clients) = rooms.get(room) {
+            for (id, tx) in clients {
+                if *id != sender_id {
+                    recipients.push(tx.clone());
+                }
+            }
+        }
+        recipients
+    }
+
+    // Forward a message to every other client in the room.
+    fn broadcast(&self, room: &str, sender_id: ClientId, message: String) {
+        // Senders are captured while locked; the lock is released when
+        // `recipients` returns.
+        let recipients = self.recipients(room, sender_id);
 
         // No mutex is held while sending messages.
         for tx in recipients {
@@ -279,16 +290,19 @@ case inline, ignore the `None` case.
 
 | Line | Code | What it means | Go comparison |
 |---|---|---|---|
-| 75 | `fn broadcast(&self, room: &str, sender_id: ClientId, message: String)` | Takes ownership of `message` (an owned `String`). `sender_id` is `ClientId`. | `message string` — Go strings are cheap to pass; Rust moves ownership unless you borrow (`&str`). |
-| 77–89 | `let recipients = { ... };` | A block expression: the last line inside `{}` is the block's value. | A Go closure called immediately, but with syntax that looks like a block. |
-| 78 | `let rooms = self.rooms.lock().unwrap();` | Lock, get guard. | `h.mu.Lock()` |
-| 80 | `rooms.get(room)` | `Option<&RoomClients>` — borrow the inner map if present. | `h.rooms[room]` (with comma-ok) |
-| 82–88 | `.map(|clients| { ... })` | If the room exists, transform its clients into a `Vec` of sender clones, skipping `sender_id`. Closures use `|args| body`. | A `for` loop building a slice; `filter`/`map`/`collect` are iterator methods like Go's `slices` package (Go 1.21+) but chained. |
-| 84 | `.filter(|(id, _)| **id != sender_id)` | `clients.iter()` yields `(&ClientId, &ClientSender)`. `**id` dereferences twice: `&&ClientId` → `&ClientId` → `ClientId`. | `if *id != sender_id` |
-| 86 | `.map(|(_, tx)| tx.clone())` | Clone each sender handle (cheap — it's an Arc-like pointer, not a deep copy of the channel). | Copying the channel value: both refer to the same underlying channel. |
-| 87 | `.collect::<Vec<_>>()` | Collect the iterator into a `Vec`. The `::<Vec<_>>` is turbofish: explicit type annotation. | `append` into a `[]Sender` slice |
-| 89 | `.unwrap_or_default()` | If `get(room)` returned `None`, use an empty `Vec`. | `if clients == nil { clients = []Sender{} }` |
-| 91–95 | `for tx in recipients { let _ = tx.send(message.clone()); }` | Send outside the lock. `tx.send` returns `Result`; `let _ =` discards it (don't crash if one peer is gone). `message.clone()` clones the string per recipient. | Loop over slice, `ch <- msg`; ignoring send errors isn't idiomatic Go but the channel is one-way here. |
+| 76–77 | `fn recipients(&self, room: &str, sender_id: ClientId) -> Vec<ClientSender>` | New helper: collect the senders of all room members except `sender_id`, returned as an owned `Vec`. | A helper func returning `[]chan<- string`. |
+| 78 | `let rooms = self.rooms.lock().unwrap();` | Lock the rooms map. The guard is dropped when `recipients` returns, so the lock is **not** held while sending. | `h.mu.Lock()` / `defer h.mu.Unlock()` |
+| 80 | `if let Some(clients) = rooms.get(room)` | `get(room)` returns `Option<&RoomClients>`; enter the body only if the room exists. | `if clients, ok := h.rooms[room]; ok { ... }` |
+| 81–85 | `for (id, tx) in clients { if *id != sender_id { recipients.push(tx.clone()); } }` | Plain `for` loop over the room's clients. `*id` dereferences `&ClientId` to `ClientId`; `tx.clone()` cheaply clones the sender handle (an Arc-like pointer, not a deep copy). | `for id, tx := range clients { if *id != senderId { recipients = append(recipients, tx) } }` |
+| 92–93 | `fn broadcast(&self, room: &str, sender_id: ClientId, message: String)` | Takes ownership of `message`. | `message string` — Go strings are cheap to pass; Rust moves ownership unless you borrow (`&str`). |
+| 94–95 | `let recipients = self.recipients(room, sender_id);` | Snapshot recipients under the lock; lock released before sending. | Call the helper, then unlock. |
+| 97–100 | `for tx in recipients { let _ = tx.send(message.clone()); }` | Send outside the lock. `tx.send` returns `Result`; `let _ =` discards it (don't crash if one peer is gone). `message.clone()` clones the string bytes per recipient. | Loop over slice, `ch <- msg`; ignoring send errors isn't idiomatic Go but the channel is one-way here. |
+
+**Why two functions?** Putting the lock and the iterator chain inside
+`broadcast` crams locking, filtering, and cloning into one expression.
+`recipients` handles the locked snapshot with an ordinary `for` loop;
+`broadcast` then sends outside the lock, mirroring how you'd write it in
+Go: lock, build a slice, unlock, then `range` over the slice sending.
 
 **Why clone per recipient?** `message` is moved into the first `send` if
 we don't clone. `tx.clone()` duplicates the *handle* to the channel, so
@@ -297,7 +311,7 @@ string bytes because each send consumes ownership.
 
 ---
 
-### 4f. Lines 98–106 — `Hub::send_event`
+### 4f. Lines 103–111 — `Hub::send_event`
 
 ```rust
     fn send_event(&self, tx: &ClientSender, event: &str) {
@@ -312,9 +326,9 @@ string bytes because each send consumes ownership.
 
 | Line | Code | What it means | Go comparison |
 |---|---|---|---|
-| 99 | `tx: &ClientSender` | Borrow the sender; don't take ownership. | `tx chan<- string` |
-| 100–102 | `json!({ "type": event }).to_string()` | Build JSON via the `json!` macro, then stringify. | `json.Marshal(map[string]any{"type": event})` then `string(...)` |
-| 105 | `let _ = tx.send(message);` | Send; ignore result with `let _ =`. | `tx <- msg` (ignoring a closed-channel panic isn't possible in Go; here we just don't check) |
+| 104 | `tx: &ClientSender` | Borrow the sender; don't take ownership. | `tx chan<- string` |
+| 105–107 | `json!({ "type": event }).to_string()` | Build JSON via the `json!` macro, then stringify. | `json.Marshal(map[string]any{"type": event})` then `string(...)` |
+| 110 | `let _ = tx.send(message);` | Send; ignore result with `let _ =`. | `tx <- msg` (ignoring a closed-channel panic isn't possible in Go; here we just don't check) |
 
 `tx.send(message)` **moves** `message` into the channel; `send_event`
 can't use `message` afterward — exactly like sending a slice-backed value
@@ -648,22 +662,22 @@ would propagate errors with `?` or handle them explicitly.
 | `let mut x = v` | lines 53, 64, 78 | Bind mutable variable (the lock guard). | `x := v` (Go vars are mutable). |
 | `&T` | `&self`, `&str` | Borrow a reference (read-only, shared). | Pointer / string. |
 | `&mut T` | `rooms.get_mut` | Borrow mutably (exclusive access). | Pointer you can write through. |
-| `move \|args\| body` | line 129 | Closure that takes ownership of captures. | Goroutine capturing by value explicitly. |
+| `move \|args\| body` | line 133 | Closure that takes ownership of captures. | Goroutine capturing by value explicitly. |
 | `match v { ... }` | lines 167, 174, 216 | Exhaustive pattern match on an enum/value. | `switch` with mandatory `default`. |
 | `Some(x) \|\| None` | line 198 | Or-pattern: match either case. | No direct equivalent; two `case`s. |
 | `Option<T>` | `get(room)`, `recv()` | Value may be absent: `Some(T)` or `None`. | Pointer that may be `nil`, or `bool, ok` idiom. |
 | `Result<T, E>` | `lock()`, `send()` | Success or error: `Ok(T)` or `Err(E)`. | `(T, error)` return. |
-| `.unwrap()` | lines 53, 64, 78, 303, 311 | Extract value from `Option`/`Result`, panic if `None`/`Err`. | `log.Fatal` on error, or direct use assuming non-nil. |
-| `let _ =` | lines 94, 105 | Discard a `Result` intentionally. | Ignoring an error return. |
-| `#[attr]` | lines 113, 290 | Attribute: metadata / code generation. | No equivalent; closest is `//go:generate` (different purpose). |
-| `.await` | lines 219, 302, 308 | Suspend until async operation completes. | Blocking channel op / I/O (but non-blocking to the runtime). |
+| `.unwrap()` | lines 53, 64, 78, 303, 307 | Extract value from `Option`/`Result`, panic if `None`/`Err`. | `log.Fatal` on error, or direct use assuming non-nil. |
+| `let _ =` | lines 94, 110 | Discard a `Result` intentionally. | Ignoring an error return. |
+| `#[attr]` | lines 113, 294 | Attribute: metadata / code generation. | No equivalent; closest is `//go:generate` (different purpose). |
+| `.await` | lines 228, 303, 307 | Suspend until async operation completes. | Blocking channel op / I/O (but non-blocking to the runtime). |
 | `impl T` | line 40 | Implement methods for type `T`. | Methods on `*T`. |
 | `Self` | lines 42–45 | Alias for the type in `impl`. | The type itself. |
 | `::<Vec<_>>` | line 87 | Turbofish: explicit type argument for generic function. | No equivalent; Go infers generics at call site since 1.18 but never needs this syntax. |
 | `enum` | `Message::Text(...)`, `Ok`/`Err`, `Some`/`None` | Sum type: one of several variants. | Interface + type switch, but exhaustive at compile time. |
 | `mod` / `use super::*` | line 311 | `mod tests` defines a submodule; `use super::*` imports every item from the parent module, including private ones (`STATIC_DIR`, `static_handler`). | `package tests` in a separate `_test.go` file; unexported names accessible because same package. |
 | `#[cfg(test)]` | line 310 | Compiles the module only under `cargo test`; excluded from normal builds. | `*_test.go` files only build during `go test`. |
-| `#[test]` / `#[tokio::test]` | lines 314, 341 | Marks a test function. Plain `#[test]` runs sync; `#[tokio::test]` spins up a Tokio runtime so async bodies may `.await`. | `func TestXxx(t *testing.T)` — discovered by name prefix. |
+| `#[test]` / `#[tokio::test]` | lines 318, 344 | Marks a test function. Plain `#[test]` runs sync; `#[tokio::test]` spins up a Tokio runtime so async bodies may `.await`. | `func TestXxx(t *testing.T)` — discovered by name prefix. |
 | `assert!` / `assert_eq!` | lines 321, 334 | Macros that panic (caught per-test by the harness) if the condition / equality fails. | `if !cond { t.Fatal(...) }` / `if got != want { t.Errorf(...) }`. |
 | `.expect(msg)` | line 318 | Extracts `Some`/`Ok` and panics with `msg` on `None`/`Err`. | `if f == nil { t.Fatal("...") }`. |
 | `.parse::<T>()` | line 344 | Parses a string into type `T` via the `FromStr` trait; `::<T>` is turbofish explicit type annotation. | `url.Parse(...)`. |
@@ -674,7 +688,7 @@ would propagate errors with `?` or handle them explicitly.
 
 ## 12. Embedded static assets & tests
 
-The server embeds `static/` at compile time (`static STATIC_DIR: Dir = include_dir!("static")` around lines 247–249) and serves it through `static_handler` (lines 263–284). After `main`, a `#[cfg(test)]` module (lines 310–441) verifies both the embedding and the handler end to end — all **11 tests pass** under `cargo test`.
+The server embeds `static/` at compile time (`static STATIC_DIR: Dir = include_dir!("static")` around lines 247–249) and serves it through `static_handler` (lines 263–284). After `main`, a `#[cfg(test)]` module (lines 310–477) verifies both the embedding and the handler end to end — all **13 tests pass** under `cargo test`.
 
 ### 12a. Code under test
 
@@ -693,24 +707,26 @@ The server embeds `static/` at compile time (`static STATIC_DIR: Dir = include_d
 | 310 | `#[cfg(test)]` | Attribute gating: compile this module only under `cargo test`. Normal `cargo build` excludes it entirely. | `*_test.go` files only build during `go test`. |
 | 311 | `mod tests { ... }` | Defines a submodule named `tests` inside the binary crate. | A separate test package (`package tests_test`), but here it's inline in the same file. |
 | 312 | `use super::*;` | Imports every item from the parent module — including **private** ones (`STATIC_DIR`, `static_handler`, `content_type`, `Hub`, `ClientId`, `ClientSender`, …). Tests live in the same logical package, so privacy doesn't block them. | Same-package `*_test.go` accessing unexported names. |
-| 314 | `#[test]` | Attribute marking a synchronous test function. | `func TestXxx(t *testing.T)` — Rust tests are found by attribute, not by `Test` name prefix. |
-| 341 | `#[tokio::test]` | Attribute marking an **async** test; the attribute spins up a Tokio runtime so the body may `.await`. | No direct equivalent; async tests need an executor. |
+| 318 | `#[test]` | Attribute marking a synchronous test function. | `func TestXxx(t *testing.T)` — Rust tests are found by attribute, not by `Test` name prefix. |
+| 344 | `#[tokio::test]` | Attribute marking an **async** test; the attribute spins up a Tokio runtime so the body may `.await`. | No direct equivalent; async tests need an executor. |
 
 ### 12c. Test walkthrough (in file order)
 
 | Test | Lines | What it checks | Go equivalent |
 |---|---|---|---|
-| `embedded_static_contains_index_html` | 314–322 | `STATIC_DIR.get_file("index.html")` returns `Some`, the contents are non-empty and contain `<!DOCTYPE html>`. | `f, err := fs.ReadFile("static/index.html"); err == nil && len(f) > 0 && strings.Contains(string(f), "<!DOCTYPE html>")`. |
-| `embedded_static_contains_app_js` | 324–330 | `STATIC_DIR.get_file("app.js")` returns `Some` with non-empty contents. | `fs.ReadFile("static/app.js")` succeeds and is non-empty. |
-| `content_type_matches_extension` | 332–339 | Four `assert_eq!` cases: `.html`, `.js`, `.css`, and unknown extension → `application/octet-stream`. | Table-driven `if got != want { t.Errorf(...) }`. |
+| `embedded_static_contains_index_html` | 319–327 | `STATIC_DIR.get_file("index.html")` returns `Some`, the contents are non-empty and contain `<!DOCTYPE html>`. | `f, err := fs.ReadFile("static/index.html"); err == nil && len(f) > 0 && strings.Contains(string(f), "<!DOCTYPE html>")`. |
+| `embedded_static_contains_app_js` | 329–335 | `STATIC_DIR.get_file("app.js")` returns `Some` with non-empty contents. | `fs.ReadFile("static/app.js")` succeeds and is non-empty. |
+| `content_type_matches_extension` | 337–376 | Four `assert_eq!` cases: `.html`, `.js`, `.css`, and unknown extension → `application/octet-stream`. | Table-driven `if got != want { t.Errorf(...) }`. |
 | `static_handler_serves_index_html_for_root` | 341–353 | `GET /` → 200, `Content-Type: text/html; charset=utf-8`, body starts with `<!DOCTYPE html>`. | `httptest.NewRecorder` + handler, check `Code == 200`, `Header().Get("Content-Type")`, body contains `<!DOCTYPE html>`. |
 | `static_handler_serves_app_js` | 355–364 | `GET /app.js` → 200, `Content-Type: application/javascript`, non-empty body. | Same recorder pattern, expect JavaScript MIME type. |
 | `static_handler_returns_404_for_missing` | 366–371 | `GET /does-not-exist.txt` → 404. | Same recorder pattern, expect `Code == 404`. |
-| `next_id_starts_at_one_and_increments` | 373–380 | `Hub::new()` hands out `ClientId` values `1`, then `2`. | Atomic counter increment. |
-| `add_returns_number_of_clients_in_room` | 382–389 | First client added to a room reports `1` peer; a second reports `2`. | `len(h.rooms[room])` after insert. |
-| `broadcast_skips_sender_and_other_rooms` | 391–408 | A broadcast in `room-a` from client A reaches client B in the same room, but not sender A nor client C in `room-b`. | Fan-out with sender filter. |
-| `remove_last_client_deletes_empty_room` | 410–421 | Removing the only client deletes the room key from the `Rooms` map. | `delete(h.rooms, room)` when empty. |
-| `send_event_sends_type_only_json` | 423–430 | `send_event(&tx, "joined")` delivers `{"type":"joined"}` — no `data` field. | Writing `{"type":"joined"}` to the client's channel. |
+| `next_id_starts_at_one_and_increments` | 378–385 | `Hub::new()` hands out `ClientId` values `1`, then `2`. | Atomic counter increment. |
+| `add_returns_number_of_clients_in_room` | 387–394 | First client added to a room reports `1` peer; a second reports `2`. | `len(h.rooms[room])` after insert. |
+| `broadcast_skips_sender_and_other_rooms` | 396–414 | A broadcast in `room-a` from client A reaches client B in the same room, but not sender A nor client C in `room-b`. | Fan-out with sender filter. |
+| `broadcast_reaches_all_other_clients_in_room` | 416–434 | A broadcast in `room-a` from client A reaches both B and C in the same room; sender A gets nothing. | Fan-out to every other member. |
+| `broadcast_to_room_with_no_clients_is_noop` | 436–446 | Broadcasting to an empty room panics nowhere and delivers to no one. | No-op fan-out. |
+| `remove_last_client_deletes_empty_room` | 448–458 | Removing the only client deletes the room key from the `Rooms` map. | `delete(h.rooms, room)` when empty. |
+| `send_event_sends_type_only_json` | 460–466 | `send_event(&tx, "joined")` delivers `{"type":"joined"}` — no `data` field. | Writing `{"type":"joined"}` to the client's channel. |
 
 **Details worth noting:**
 
@@ -718,9 +734,9 @@ The server embeds `static/` at compile time (`static STATIC_DIR: Dir = include_d
 - `contents()` gives `&[u8]`; `String::from_utf8_lossy` converts to a lossy UTF-8 string (`string(b)` in Go).
 - `resp.headers()[header::CONTENT_TYPE]` indexes the header map by the `CONTENT_TYPE` constant and compares to the expected string literal — Go's `resp.Header().Get("Content-Type")` does the same thing with less ceremony.
 - The async tests (`static_handler_*`) need `#[tokio::test]` because `static_handler` is `async` and its result must be `.await`ed.
-- `body_to_string` (lines 432–440) reads the axum response body: `use http_body_util::BodyExt as _` imports the `BodyExt` trait so `.collect()` is in scope without binding a name (`_` discards the import name); `into_body().collect().await` drains the stream (`io.ReadAll` in Go); `to_bytes()` gives the bytes; `from_utf8_lossy` converts to string.
+- `body_to_string` (lines 468–476) reads the axum response body: `use http_body_util::BodyExt as _` imports the `BodyExt` trait so `.collect()` is in scope without binding a name (`_` discards the import name); `into_body().collect().await` drains the stream (`io.ReadAll` in Go); `to_bytes()` gives the bytes; `from_utf8_lossy` converts to string.
 - `assert_eq!` uses `Debug` formatting on failure, so you see both values — like `t.Errorf("got %v, want %v", got, want)`.
-- The five new `Hub` tests (lines 373–430) exercise the refactored type aliases (`ClientId`, `ClientSender`, `RoomClients`, `Rooms`) — they were written first (TDD red step) and confirm the aliases behave identically to the old nested generics.
+- The seven `Hub` tests (lines 378–466) exercise the refactored type aliases (`ClientId`, `ClientSender`, `RoomClients`, `Rooms`) — they were written first (TDD red step) and confirm the aliases behave identically to the old nested generics. Two of them (`broadcast_reaches_all_other_clients_in_room`, `broadcast_to_room_with_no_clients_is_noop`) are characterization tests for the `recipients`/`broadcast` refactor.
 
 ### 12d. Running the tests
 
@@ -731,7 +747,7 @@ cargo test
 cargo test --release
 ```
 
-Output: `test result: ok. 11 passed; 0 failed`. The test module compiles to its own test binary under `target/debug/deps/`, run once and then discarded — nothing is left in the repo but source (per the build-artifact rule, `target/` is ignored).
+Output: `test result: ok. 13 passed; 0 failed`. The test module compiles to its own test binary under `target/debug/deps/`, run once and then discarded — nothing is left in the repo but source (per the build-artifact rule, `target/` is ignored).
 
 ---
 
@@ -763,7 +779,7 @@ only the server language changed. The browser can't tell the difference.
    <details><summary>Answer</summary>`broadcast` locks the rooms map to snapshot the recipient senders, then sends outside the lock. Both offers are queued in each recipient's `mpsc` channel and delivered in order per channel.</details>
 3. Why does `add` call `room.to_string()`?
    <details><summary>Answer</summary>`room` is `&str` (a borrowed view), but the map key type is owned `String`. `.to_string()` clones the bytes into an owned value the map can keep.</details>
-4. What does `move` on line 129 capture, and why?
+4. What does `move` on line 133 capture, and why?
    <details><summary>Answer</summary>`hub` and `room` are moved into the closure because the closure runs later (when the WebSocket upgrades), potentially after `websocket_handler` returns.</details>
 5. Translate `Hub::add` into Go in one function signature.
    <details><summary>Answer</summary>`func (h *Hub) add(room string, id uint64, tx chan<- string) int` — plus a `sync.Mutex` around the maps, locked inside. In Rust the alias is `fn add(&self, room: &str, id: ClientId, tx: ClientSender) -> usize`.</details>

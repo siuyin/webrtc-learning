@@ -154,16 +154,17 @@ Unlike `01-browser-hello`, where you copy-paste SDP blobs between tabs by hand, 
 |---|---|---|
 | `ClientId`, `ClientSender`, `RoomClients`, `Rooms` | 29–32 | Readable type aliases for `u64`, `mpsc::UnboundedSender<String>`, the per-room client map, and the rooms map |
 | `Hub` | 34–37 | `Mutex<Rooms>` over rooms map + `AtomicU64` client id counter |
-| `Hub::new` | 40–45 | Constructor: empty rooms, id starting at 1 |
-| `Hub::next_id` | 47–49 | Allocate the next `ClientId` (relaxed atomic) |
-| `Hub::add` | 51–60 | Insert client into its room; return number of peers |
-| `Hub::remove` | 62–73 | Remove client; drop the room entry when empty |
-| `Hub::broadcast` | 75–96 | Clone recipient senders under the lock, then send the message to every room member except `sender_id` |
-| `Hub::send_event` | 98–106 | Send `{"type": event}` to one client |
-| `ConnectParams` | 113–116 | Deserialize `?room=<room>` query |
-| `websocket_handler` | 118–130 | Validate room length (1–64 bytes, else HTTP 400); upgrade WebSocket |
-| `handle_socket` | 136–241 | Register client, send `joined`/`peer-present`/`peer-joined`, `tokio::select!` loop over incoming frames and outgoing channel, cleanup + `peer-left` |
-| `main` | 290–304 | Router (`/ws`, `static_handler` fallback serving embedded assets), bind `0.0.0.0:8080`, serve |
+| `Hub::new` | 38–43 | Constructor: empty rooms, id starting at 1 |
+| `Hub::next_id` | 45–47 | Allocate the next `ClientId` (relaxed atomic) |
+| `Hub::add` | 49–60 | Insert client into its room; return number of peers |
+| `Hub::remove` | 62–74 | Remove client; drop the room entry when empty |
+| `Hub::recipients` | 76–90 | Snapshot recipient senders (room members except `sender_id`) under the lock, released on return |
+| `Hub::broadcast` | 92–101 | Clone recipients under the lock via `recipients`, then send outside the lock, skipping `sender_id` |
+| `Hub::send_event` | 103–111 | Send `{"type": event}` to one client |
+| `ConnectParams` | 117–120 | Deserialize `?room=<room>` query |
+| `websocket_handler` | 122–134 | Validate room length (1–64 bytes, else HTTP 400); upgrade WebSocket |
+| `handle_socket` | 140–245 | Register client, send `joined`/`peer-present`/`peer-joined`, `tokio::select!` loop over incoming frames and outgoing channel, cleanup + `peer-left` |
+| `main` | 294–308 | Router (`/ws`, `static_handler` fallback serving embedded assets), bind `0.0.0.0:8080`, serve |
 
 Every client gets its own writer task: outgoing messages are pushed into an `mpsc::unbounded_channel` by `broadcast`/`send_event`, and a single task drains it onto the split WebSocket sender half, so no locking is needed around WS writes.
 
