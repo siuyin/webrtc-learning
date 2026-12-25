@@ -11,18 +11,18 @@ First run downloads the dependencies:
 axum v0.8 (ws)
 tokio v1 (full)
 serde
-tower-http v0.6 (fs)
+include_dir v0.7 (embedded static assets)
 serde_json
 futures-util v0.3
 
 The Rust server:
 
-- Serves the static UI from `./static` at `http://localhost:8080/`.
+- Serves the static UI (compiled into the binary) at `http://localhost:8080/`.
 - Exposes WebSocket signaling at `ws://localhost:8080/ws?room=<room>`.
 - Listens on `0.0.0.0:8080` (check the terminal output for `Rust signaling server listening on :8080`).
 - Runs an in-memory signaling hub; no external process is required.
 
-**Note:** static assets are read from `./static` at runtime, so start the server from inside `03-signaling-rust/` (no compile-time embedding yet).
+Static assets are embedded at compile time with `include_dir`, so the binary runs from **any** directory — no `./static` folder needed at runtime.
 
 Open two browser tabs:
 
@@ -123,7 +123,7 @@ Unlike `01-browser-hello`, where you copy-paste SDP blobs between tabs by hand, 
 | `ConnectParams` | 122–125 | Deserialize `?room=<room>` query |
 | `websocket_handler` | 127–144 | Validate room length (1–64 bytes, else HTTP 400); upgrade WebSocket |
 | `handle_socket` | 150–273 | Register client, send `joined`/`peer-present`/`peer-joined`, `tokio::select!` loop over incoming frames and outgoing channel, cleanup + `peer-left` |
-| `main` | 279–299 | Router (`/ws`, `ServeDir::new("static")` fallback), bind `0.0.0.0:8080`, serve |
+| `main` | 279–299 | Router (`/ws`, `static_handler` fallback serving embedded assets), bind `0.0.0.0:8080`, serve |
 
 Every client gets its own writer task: outgoing messages are pushed into an `mpsc::unbounded_channel` by `broadcast`/`send_event`, and a single task drains it onto the split WebSocket sender half, so no locking is needed around WS writes.
 
@@ -157,9 +157,9 @@ Event-driven flow (no button):
 | Signaling bus | Embedded NATS (`nats-server/v2` + `nats.go`), per-room subject `webrtc.<base64url(room)>.signal` | In-memory `Hub` with per-client `mpsc` channels |
 | Room fan-out | NATS publish/subscribe; sender filtered by `Envelope.Sender` | `broadcast` clones senders under lock, skips `sender_id` |
 | Forwarded payload | `Envelope.Data` (inner payload); earlier double-wrap bug fixed by passing `msg.Data` not whole `data` | Original client JSON text forwarded unchanged — no double-wrap possible |
-| Static assets | `//go:embed static`, served via `fs.Sub` (binary runs from any dir) | `ServeDir::new("static")` (reads `./static` at runtime; run from `03-signaling-rust/`) |
+| Static assets | `//go:embed static`, served via `fs.Sub` (binary runs from any dir) | `include_dir` v0.7 compiled into the binary (binary runs from any dir) |
 | Binary | Single self-contained Go binary | Rust binary; cargo build artifacts live in `target/` |
 | ICE model | Trickle ICE | Trickle ICE |
 | UI flow | Connect to room → Create Offer → send | Connect to room → Create Offer → send |
 | Room concept | `?room=<room>` scopes which peers exchange messages | `?room=<room>` scopes which peers exchange messages |
-| Binary scope | Runnable from any directory | Must run from `03-signaling-rust/` until assets are embedded |
+| Binary scope | Runnable from any directory | Runnable from any directory (assets embedded at compile time) |

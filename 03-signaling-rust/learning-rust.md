@@ -22,6 +22,7 @@ source. Sections follow the file top to bottom.
 9. [Ownership map: one message end to end](#9-ownership-map-one-message-end-to-end)
 10. [Error handling in this file](#10-error-handling-in-this-file)
 11. [Quick syntax reference](#11-quick-syntax-reference)
+12. [Embedded static assets & tests](#12-embedded-static-assets--tests)
 
 ---
 
@@ -589,7 +590,7 @@ async fn main() {
 
     let app = Router::new()
         .route("/ws", get(websocket_handler))
-        .fallback_service(ServeDir::new("static"))
+        .fallback_service(get(static_handler))
         .with_state(hub);
 
     let listener = tokio::net::TcpListener::bind(
@@ -611,9 +612,9 @@ async fn main() {
 | 279 | `#[tokio::main]` | Attribute macro: sets up the Tokio async runtime and runs `async fn main` on it. | Go has a built-in runtime; Rust needs an explicit one (`tokio`). |
 | 279–280 | `async fn main() {` | Async entry point. | `func main()` — but body can `.await`. |
 | 281 | `let hub = Arc::new(Hub::new());` | Wrap `Hub` in an atomically reference-counted pointer so multiple tasks can share it. | `hub := &Hub{}` (shared pointer implicit); Rust makes sharing explicit via `Arc`. |
-| 283–286 | `Router::new().route(...).fallback_service(...).with_state(hub)` | Build the axum router: `/ws` → handler, everything else → serve `static/` dir, attach `hub` as state. | `mux := http.NewServeMux(); mux.HandleFunc("/ws", ...); mux.Handle("/", http.FileServer(...))` |
+| 283–286 | `Router::new().route(...).fallback_service(...).with_state(hub)` | Build the axum router: `/ws` → handler, everything else → serve embedded assets via `static_handler`, attach `hub` as state. | `mux := http.NewServeMux(); mux.HandleFunc("/ws", ...); mux.Handle("/", http.FileServer(...))` |
 | 284 | `.route("/ws", get(websocket_handler))` | Route GET `/ws` to the handler. | `mux.HandleFunc("/ws", handler)` |
-| 285 | `.fallback_service(ServeDir::new("static"))` | Serve files from `./static` for unmatched routes. Runs from CWD — see README. | `http.FileServer(http.Dir("static"))` |
+| 285 | `.fallback_service(get(static_handler))` | Serve files compiled into the binary via `include_dir` for unmatched routes. Runs from any directory (assets embedded at compile time). | `http.FileServer(http.Dir("static"))` |
 | 286 | `.with_state(hub)` | Make `hub` available to extractors as `State<Arc<Hub>>`. | Closing over `hub` in handlers; axum passes it via request state. |
 | 288–292 | `TcpListener::bind("0.0.0.0:8080").await.unwrap()` | Bind to port 8080 on all interfaces. `.await` the async bind; `unwrap()` panics on failure. | `net.Listen("tcp", ":8080")` + `if err != nil` |
 | 294 | `println!(...)` | Startup log. | `log.Printf` |
@@ -681,6 +682,70 @@ would propagate errors with `?` or handle them explicitly.
 | `Self` | lines 35, 36 | Alias for the type in `impl`. | The type itself. |
 | `::<Vec<_>>` | line 93 | Turbofish: explicit type argument for generic function. | No equivalent; Go infers generics at call site since 1.18 but never needs this syntax. |
 | `enum` | `Message::Text(...)`, `Ok`/`Err`, `Some`/`None` | Sum type: one of several variants. | Interface + type switch, but exhaustive at compile time. |
+| `mod` / `use super::*` | line 350 | `mod tests` defines a submodule; `use super::*` imports every item from the parent module, including private ones (`STATIC_DIR`, `static_handler`). | `package tests` in a separate `_test.go` file; unexported names accessible because same package. |
+| `#[cfg(test)]` | line 349 | Compiles the module only under `cargo test`; excluded from normal builds. | `*_test.go` files only build during `go test`. |
+| `#[test]` / `#[tokio::test]` | lines 353, 382 | Marks a test function. Plain `#[test]` runs sync; `#[tokio::test]` spins up a Tokio runtime so async bodies may `.await`. | `func TestXxx(t *testing.T)` — discovered by name prefix. |
+| `assert!` / `assert_eq!` | lines 360, 373 | Macros that panic (caught per-test by the harness) if the condition / equality fails. | `if !cond { t.Fatal(...) }` / `if got != want { t.Errorf(...) }`. |
+| `.expect(msg)` | line 357 | Extracts `Some`/`Ok` and panics with `msg` on `None`/`Err`. | `if f == nil { t.Fatal("...") }`. |
+| `.parse::<T>()` | line 384 | Parses a string into type `T` via the `FromStr` trait; `::<T>` is turbofish explicit type annotation. | `url.Parse(...)`. |
+| `use http_body_util::BodyExt as _` | line 416 | Imports only the trait so its methods (`.collect()`) are in scope, without binding a name; `_` discards the import name. | No equivalent; Go trait-like behavior needs an interface type. |
+
+---
+---
+
+## 12. Embedded static assets & tests
+
+The server embeds `static/` at compile time (`static STATIC_DIR: Dir = include_dir!("static")` around line 282) and serves it through `static_handler` (lines 296–317). After `main`, a `#[cfg(test)]` module (lines 349–424) verifies both the embedding and the handler end to end — all **6 tests pass** under `cargo test`.
+
+### 12a. Code under test
+
+| Item | Lines | What it does | Go comparison |
+|---|---|---|---|
+| `static STATIC_DIR: Dir = include_dir!("static")` | 282 | Embeds the entire `static/` tree into the binary at compile time. `STATIC_DIR` is a static global you can query with `.get_file(path)`. | `//go:embed static` plus an `embed.FS` you query with `ReadFile`. |
+| `content_type(path)` | 284–294 | Extension → MIME string (`text/html`, `application/javascript`, …), defaulting to `application/octet-stream`. | `mime.TypeByExtension(filepath.Ext(path))`. |
+| `static_handler(uri)` | 296–317 | Async axum request handler: strips the leading `/`, maps `/` → `index.html`, looks up the file in `STATIC_DIR`, and returns a 200 with the right content type or a 404. | `http.FileServer(http.Dir("static"))` plus an `index.html` fallback you'd write yourself. |
+
+`main` wires it in with `.fallback_service(get(static_handler))` (line 329) — unmatched routes (everything except `/ws`) fall through to this handler.
+
+### 12b. Test module scaffolding
+
+| Lines | Code | What it means | Go comparison |
+|---|---|---|---|
+| 349 | `#[cfg(test)]` | Attribute gating: compile this module only under `cargo test`. Normal `cargo build` excludes it entirely. | `*_test.go` files only build during `go test`. |
+| 350 | `mod tests { ... }` | Defines a submodule named `tests` inside the binary crate. | A separate test package (`package tests_test`), but here it's inline in the same file. |
+| 351 | `use super::*;` | Imports every item from the parent module — including **private** ones (`STATIC_DIR`, `static_handler`, `content_type`). Tests live in the same logical package, so privacy doesn't block them. | Same-package `*_test.go` accessing unexported names. |
+| 353 | `#[test]` | Attribute marking a synchronous test function. | `func TestXxx(t *testing.T)` — Rust tests are found by attribute, not by `Test` name prefix. |
+| 382 | `#[tokio::test]` | Attribute marking an **async** test; the attribute spins up a Tokio runtime so the body may `.await`. | No direct equivalent; async tests need an executor. |
+
+### 12c. Test walkthrough (in file order)
+
+| Test | Lines | What it checks | Go equivalent |
+|---|---|---|---|
+| `embedded_static_contains_index_html` | 353–361 | `STATIC_DIR.get_file("index.html")` returns `Some`, the contents are non-empty and contain `<!DOCTYPE html>`. | `f, err := fs.ReadFile("static/index.html"); err == nil && len(f) > 0 && strings.Contains(string(f), "<!DOCTYPE html>")`. |
+| `embedded_static_contains_app_js` | 363–369 | `STATIC_DIR.get_file("app.js")` returns `Some` with non-empty contents. | `fs.ReadFile("static/app.js")` succeeds and is non-empty. |
+| `content_type_matches_extension` | 371–380 | Four `assert_eq!` cases: `.html`, `.js`, `.css`, and unknown extension → `application/octet-stream`. | Table-driven `if got != want { t.Errorf(...) }`. |
+| `static_handler_serves_index_html_for_root` | 382–393 | `GET /` → 200, `Content-Type: text/html; charset=utf-8`, body starts with `<!DOCTYPE html>`. | `httptest.NewRecorder` + handler, check `Code == 200`, `Header().Get("Content-Type")`, body contains `<!DOCTYPE html>`. |
+| `static_handler_serves_app_js` | 395–406 | `GET /app.js` → 200, `Content-Type: application/javascript`, non-empty body. | Same recorder pattern, expect JavaScript MIME type. |
+| `static_handler_returns_404_for_missing` | 408–413 | `GET /does-not-exist.txt` → 404. | Same recorder pattern, expect `Code == 404`. |
+
+**Details worth noting:**
+
+- `get_file` returns `Option<&File>` — `.expect("index.html should be embedded")` unwraps and panics with a message if `None`. In Go you'd write `if err != nil { t.Fatal(...) }` instead.
+- `contents()` gives `&[u8]`; `String::from_utf8_lossy` converts to a lossy UTF-8 string (`string(b)` in Go).
+- `resp.headers()[header::CONTENT_TYPE]` indexes the header map by the `CONTENT_TYPE` constant and compares to the expected string literal — Go's `resp.Header().Get("Content-Type")` does the same thing with less ceremony.
+- The async tests (`static_handler_*`) need `#[tokio::test]` because `static_handler` is `async` and its result must be `.await`ed.
+- `body_to_string` (lines 415–423) reads the axum response body: `use http_body_util::BodyExt as _` imports the `BodyExt` trait so `.collect()` is in scope without binding a name (`_` discards the import name); `into_body().collect().await` drains the stream (`io.ReadAll` in Go); `to_bytes()` gives the bytes; `from_utf8_lossy` converts to string.
+- `assert_eq!` uses `Debug` formatting on failure, so you see both values — like `t.Errorf("got %v, want %v", got, want)`.
+
+### 12d. Running the tests
+
+From `03-signaling-rust/`:
+
+```bash
+cargo test
+```
+
+Output: `test result: ok. 6 passed; 0 failed`. The test module compiles to its own test binary under `target/debug/deps/`, run once and then discarded — nothing is left in the repo but source (per the build-artifact rule, `target/` is ignored).
 
 ---
 
@@ -695,9 +760,9 @@ If you've read chapter 02, the differences are:
 | Async | goroutines + `select` | Tokio runtime + `async`/`.await` + `select!` |
 | Shared state | `sync.Mutex` + map | `Arc<Mutex<HashMap<...>>>` |
 | Channels | none (direct WS broadcast) | `mpsc::unbounded_channel` per client |
-| Static assets | `//go:embed static` | `ServeDir::new("static")` (reads `./static` at runtime) |
+| Static assets | `//go:embed static` | `include_dir` v0.7 compiled into the binary (runs from any directory) |
 | Signaling bus | Embedded NATS per-room subjects | Direct in-memory hub broadcast |
-| Binary | Single Go binary, runs anywhere | Rust binary; run from `03-signaling-rust/` |
+| Binary | Single Go binary, runs anywhere | Rust binary; runs anywhere (assets embedded at compile time) |
 
 The client (`static/app.js`) is intentionally identical to chapter 02 —
 only the server language changed. The browser can't tell the difference.
@@ -722,3 +787,7 @@ only the server language changed. The browser can't tell the difference.
    <details><summary>Answer</summary>`tokio::select! { ... }` around `receiver.next()` (from browser) and `rx.recv()` (to browser).</details>
 8. Where would a real app replace `.unwrap()`?
    <details><summary>Answer</summary>At startup (bind, serve) you'd return a `Result` from `main` or match on `Err`; in the hot path (JSON parse, WS send) you already handle errors explicitly instead of unwrapping.</details>
+9. Why can the test module call `STATIC_DIR` and `static_handler` directly without importing them from another crate?
+   <details><summary>Answer</summary>`use super::*` pulls every item from the parent module into scope, including private ones — tests live in the same logical package, just like a same-package `*_test.go` file in Go can access unexported names.</details>
+10. When do you need `#[tokio::test]` instead of `#[test]`?
+   <details><summary>Answer</summary>When the test body `.await`s an async function. `#[tokio::test]` spins up a Tokio runtime; plain `#[test]` runs a synchronous function with no async context.</details>
