@@ -13,7 +13,10 @@ specific exercise, a `See:` note points to that folder.
 browser APIs that enable real-time audio, video, and arbitrary data exchange
 directly between browsers without an intermediary media server. Browsers in two
 tabs (or different machines) can talk peer-to-peer once a connection is
-negotiated.
+negotiated. Each `PeerConnection` links exactly two peers, so WebRTC itself is a
+point-to-point system — a fully connected mesh of `n` peers requires **n(n−1)/2**
+`PeerConnection`s (e.g. 4 peers → 6 connections, 10 peers → 45). Larger sessions
+typically use a media server (SFU/MCU) to avoid this overhead.
 
 ### PeerConnection (`RTCPeerConnection`)
 The central WebRTC API object. It manages the network path between two peers:
