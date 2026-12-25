@@ -1,10 +1,20 @@
-## Run the application
+## Build and run
 
 WebRTC requires a secure browser context. `localhost` qualifies, so no HTTPS certificate is needed locally.
 
-From the `03-signaling-rust` directory:
+Run all commands from the `03-signaling-rust` directory. Static assets are embedded at compile time with `include_dir`, so the binary runs from **any** directory — no `./static` folder needed at runtime.
 
+### Debug build
+
+```sh
 cargo run
+```
+or, to build then run the binary directly:
+
+```sh
+cargo build
+./target/debug/signaling-rust   # run from any directory
+```
 
 First run downloads the dependencies:
 
@@ -15,14 +25,43 @@ include_dir v0.7 (embedded static assets)
 serde_json
 futures-util v0.3
 
+### Release build
+
+```sh
+cargo build --release
+./target/release/signaling-rust   # run from any directory
+```
+
+### Static release build (Linux amd64, static-pie)
+
+Produces a statically linked binary that has no dynamic libc dependency:
+
+```sh
+RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target x86_64-unknown-linux-gnu
+./target/x86_64-unknown-linux-gnu/release/signaling-rust   # run from any directory
+```
+
+You can verify the result with `file target/x86_64-unknown-linux-gnu/release/signaling-rust`.
+
+### Tests
+
+```sh
+cargo test
+cargo test --release
+```
+
+For the static target:
+
+```sh
+RUSTFLAGS="-C target-feature=+crt-static" cargo test --release --target x86_64-unknown-linux-gnu
+```
+
 The Rust server:
 
 - Serves the static UI (compiled into the binary) at `http://localhost:8080/`.
 - Exposes WebSocket signaling at `ws://localhost:8080/ws?room=<room>`.
 - Listens on `0.0.0.0:8080` (check the terminal output for `Rust signaling server listening on :8080`).
 - Runs an in-memory signaling hub; no external process is required.
-
-Static assets are embedded at compile time with `include_dir`, so the binary runs from **any** directory — no `./static` folder needed at runtime.
 
 Open two browser tabs:
 
@@ -102,7 +141,7 @@ sequenceDiagram
 Unlike `01-browser-hello`, where you copy-paste SDP blobs between tabs by hand, this chapter automates signaling through the Rust server:
 
 - **Room-scoped relay.** Clients connect to `/ws?room=<room>` (room must be 1–64 bytes). The hub forwards `offer`, `answer`, and `candidate` messages only to other clients in the same room. Unknown message types are ignored.
-- **In-memory hub.** A `Mutex<HashMap<String, HashMap<u64, mpsc::UnboundedSender<String>>>>` maps each room to its connected clients, each with a unique `u64` client id and an outgoing `mpsc::unbounded_channel`. `broadcast` clones sender handles under the lock and sends outside the lock, skipping the originating client.
+- **In-memory hub.** A `Mutex<Rooms>` maps each room to its connected clients, each with a unique `ClientId` (`u64`) and an outgoing `ClientSender` (`mpsc::unbounded_channel`). `broadcast` clones sender handles under the lock and sends outside the lock, skipping the originating client. See the type aliases `ClientId`, `ClientSender`, `RoomClients`, and `Rooms` in `src/main.rs` (lines 29–32).
 - **Raw forwarding.** The server forwards the client's JSON text unchanged, so the browser receives exactly `{"type":"offer","data":{...}}` — no intermediate envelope, so there is no double-wrapping risk.
 - **Lifecycle events.** The server sends `joined`, `peer-joined`, `peer-present`, and `peer-left` as `{"type": "..."}` messages with no `data` field; the client reads `msg.type` only for these.
 - **WebSocket handling.** `sendSignal()` serializes `{ type, data }` JSON; close/error frames break the read/write loop; binary, ping, and pong frames are ignored.
@@ -113,17 +152,18 @@ Unlike `01-browser-hello`, where you copy-paste SDP blobs between tabs by hand, 
 
 | Component | Lines | Purpose |
 |---|---|---|
-| `Hub` | 28–31 | `Mutex` over rooms map + `AtomicU64` client id counter |
-| `Hub::new` | 34–39 | Constructor: empty rooms, id starting at 1 |
-| `Hub::next_id` | 41–43 | Allocate the next client id (relaxed atomic) |
-| `Hub::add` | 46–61 | Insert client into its room; return number of peers |
-| `Hub::remove` | 64–74 | Remove client; drop the room entry when empty |
-| `Hub::broadcast` | 77–102 | Clone recipient senders under the lock, then send the message to every room member except `sender_id` |
-| `Hub::send_event` | 105–115 | Send `{"type": event}` to one client |
-| `ConnectParams` | 122–125 | Deserialize `?room=<room>` query |
-| `websocket_handler` | 127–144 | Validate room length (1–64 bytes, else HTTP 400); upgrade WebSocket |
-| `handle_socket` | 150–273 | Register client, send `joined`/`peer-present`/`peer-joined`, `tokio::select!` loop over incoming frames and outgoing channel, cleanup + `peer-left` |
-| `main` | 279–299 | Router (`/ws`, `static_handler` fallback serving embedded assets), bind `0.0.0.0:8080`, serve |
+| `ClientId`, `ClientSender`, `RoomClients`, `Rooms` | 29–32 | Readable type aliases for `u64`, `mpsc::UnboundedSender<String>`, the per-room client map, and the rooms map |
+| `Hub` | 34–37 | `Mutex<Rooms>` over rooms map + `AtomicU64` client id counter |
+| `Hub::new` | 40–45 | Constructor: empty rooms, id starting at 1 |
+| `Hub::next_id` | 47–49 | Allocate the next `ClientId` (relaxed atomic) |
+| `Hub::add` | 51–60 | Insert client into its room; return number of peers |
+| `Hub::remove` | 62–73 | Remove client; drop the room entry when empty |
+| `Hub::broadcast` | 75–96 | Clone recipient senders under the lock, then send the message to every room member except `sender_id` |
+| `Hub::send_event` | 98–106 | Send `{"type": event}` to one client |
+| `ConnectParams` | 113–116 | Deserialize `?room=<room>` query |
+| `websocket_handler` | 118–130 | Validate room length (1–64 bytes, else HTTP 400); upgrade WebSocket |
+| `handle_socket` | 136–241 | Register client, send `joined`/`peer-present`/`peer-joined`, `tokio::select!` loop over incoming frames and outgoing channel, cleanup + `peer-left` |
+| `main` | 290–304 | Router (`/ws`, `static_handler` fallback serving embedded assets), bind `0.0.0.0:8080`, serve |
 
 Every client gets its own writer task: outgoing messages are pushed into an `mpsc::unbounded_channel` by `broadcast`/`send_event`, and a single task drains it onto the split WebSocket sender half, so no locking is needed around WS writes.
 
@@ -158,7 +198,7 @@ Event-driven flow (no button):
 | Room fan-out | NATS publish/subscribe; sender filtered by `Envelope.Sender` | `broadcast` clones senders under lock, skips `sender_id` |
 | Forwarded payload | `Envelope.Data` (inner payload); earlier double-wrap bug fixed by passing `msg.Data` not whole `data` | Original client JSON text forwarded unchanged — no double-wrap possible |
 | Static assets | `//go:embed static`, served via `fs.Sub` (binary runs from any dir) | `include_dir` v0.7 compiled into the binary (binary runs from any dir) |
-| Binary | Single self-contained Go binary | Rust binary; cargo build artifacts live in `target/` |
+| Binary | Single self-contained Go binary | Rust binary built with `cargo build` / `cargo build --release`; build artifacts live in `target/` (git-ignored). Static release build supported via `--target x86_64-unknown-linux-gnu` with `+crt-static`. |
 | ICE model | Trickle ICE | Trickle ICE |
 | UI flow | Connect to room → Create Offer → send | Connect to room → Create Offer → send |
 | Room concept | `?room=<room>` scopes which peers exchange messages | `?room=<room>` scopes which peers exchange messages |

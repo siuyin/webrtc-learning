@@ -1,23 +1,23 @@
 use axum::{
+    Router,
     body::Body,
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
         Query, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{header, StatusCode, Uri},
+    http::{StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::get,
-    Router,
 };
 use futures_util::{SinkExt, StreamExt};
-use include_dir::{include_dir, Dir};
+use include_dir::{Dir, include_dir};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
     },
 };
 use tokio::sync::mpsc;
@@ -26,8 +26,13 @@ use tokio::sync::mpsc;
 // Shared application state
 // --------------------------------------------------
 
+type ClientId = u64;
+type ClientSender = mpsc::UnboundedSender<String>;
+type RoomClients = HashMap<ClientId, ClientSender>;
+type Rooms = HashMap<String, RoomClients>;
+
 struct Hub {
-    rooms: Mutex<HashMap<String, HashMap<u64, mpsc::UnboundedSender<String>>>>,
+    rooms: Mutex<Rooms>,
     next_client_id: AtomicU64,
 }
 
@@ -39,22 +44,15 @@ impl Hub {
         }
     }
 
-    fn next_id(&self) -> u64 {
+    fn next_id(&self) -> ClientId {
         self.next_client_id.fetch_add(1, Ordering::Relaxed)
     }
 
     // Register a client in a room.
-    fn add(
-        &self,
-        room: &str,
-        id: u64,
-        tx: mpsc::UnboundedSender<String>,
-    ) -> usize {
+    fn add(&self, room: &str, id: ClientId, tx: ClientSender) -> usize {
         let mut rooms = self.rooms.lock().unwrap();
 
-        let clients = rooms
-            .entry(room.to_string())
-            .or_default();
+        let clients = rooms.entry(room.to_string()).or_default();
 
         clients.insert(id, tx);
 
@@ -62,7 +60,7 @@ impl Hub {
     }
 
     // Remove a client from a room.
-    fn remove(&self, room: &str, id: u64) {
+    fn remove(&self, room: &str, id: ClientId) {
         let mut rooms = self.rooms.lock().unwrap();
 
         if let Some(clients) = rooms.get_mut(room) {
@@ -75,12 +73,7 @@ impl Hub {
     }
 
     // Forward a message to every other client in the room.
-    fn broadcast(
-        &self,
-        room: &str,
-        sender_id: u64,
-        message: String,
-    ) {
+    fn broadcast(&self, room: &str, sender_id: ClientId, message: String) {
         let recipients = {
             let rooms = self.rooms.lock().unwrap();
 
@@ -103,14 +96,11 @@ impl Hub {
     }
 
     // Send a server-generated event to one client.
-    fn send_event(
-        &self,
-        tx: &mpsc::UnboundedSender<String>,
-        event: &str,
-    ) {
+    fn send_event(&self, tx: &ClientSender, event: &str) {
         let message = json!({
             "type": event
-        }).to_string();
+        })
+        .to_string();
 
         let _ = tx.send(message);
     }
@@ -133,49 +123,33 @@ async fn websocket_handler(
     let room = params.room;
 
     if room.is_empty() || room.len() > 64 {
-        return (
-            StatusCode::BAD_REQUEST,
-            "Invalid room",
-        ).into_response();
+        return (StatusCode::BAD_REQUEST, "Invalid room").into_response();
     }
 
-    ws.on_upgrade(move |socket| {
-        handle_socket(socket, hub, room)
-    })
+    ws.on_upgrade(move |socket| handle_socket(socket, hub, room))
 }
 
 // --------------------------------------------------
 // Individual client connection
 // --------------------------------------------------
 
-async fn handle_socket(
-    socket: WebSocket,
-    hub: Arc<Hub>,
-    room: String,
-) {
+async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, room: String) {
     let id = hub.next_id();
 
     // Each client gets an outgoing message queue.
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let (tx, mut rx): (ClientSender, _) = mpsc::unbounded_channel::<String>();
 
     // Register the client.
     let count = hub.add(&room, id, tx.clone());
 
-    println!(
-        "Client {} joined room '{}' ({} peers)",
-        id, room, count
-    );
+    println!("Client {} joined room '{}' ({} peers)", id, room, count);
 
     // Notify this client.
     hub.send_event(&tx, "joined");
 
     // Notify existing clients.
     if count > 1 {
-        hub.broadcast(
-            &room,
-            id,
-            json!({"type": "peer-joined"}).to_string(),
-        );
+        hub.broadcast(&room, id, json!({"type": "peer-joined"}).to_string());
 
         hub.send_event(&tx, "peer-present");
     }
@@ -261,16 +235,9 @@ async fn handle_socket(
     // Clean up when the connection ends.
     hub.remove(&room, id);
 
-    hub.broadcast(
-        &room,
-        id,
-        json!({"type": "peer-left"}).to_string(),
-    );
+    hub.broadcast(&room, id, json!({"type": "peer-left"}).to_string());
 
-    println!(
-        "Client {} left room '{}'",
-        id, room
-    );
+    println!("Client {} left room '{}'", id, room);
 }
 
 // --------------------------------------------------
@@ -329,17 +296,11 @@ async fn main() {
         .fallback_service(get(static_handler))
         .with_state(hub);
 
-    let listener = tokio::net::TcpListener::bind(
-        "0.0.0.0:8080"
-    )
-    .await
-    .unwrap();
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await.unwrap();
 
     println!("Rust signaling server listening on :8080");
 
-    axum::serve(listener, app)
-        .await
-        .unwrap();
+    axum::serve(listener, app).await.unwrap();
 }
 
 // --------------------------------------------------
@@ -372,10 +333,7 @@ mod tests {
     fn content_type_matches_extension() {
         assert_eq!(content_type("index.html"), "text/html; charset=utf-8");
         assert_eq!(content_type("app.js"), "application/javascript");
-        assert_eq!(
-            content_type("style.css"),
-            "text/css; charset=utf-8"
-        );
+        assert_eq!(content_type("style.css"), "text/css; charset=utf-8");
         assert_eq!(content_type("unknown.bin"), "application/octet-stream");
     }
 
@@ -412,6 +370,65 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
+    #[test]
+    fn next_id_starts_at_one_and_increments() {
+        let hub = Hub::new();
+        let id1: ClientId = hub.next_id();
+        let id2: ClientId = hub.next_id();
+        assert_eq!(id1, 1);
+        assert_eq!(id2, 2);
+    }
+
+    #[test]
+    fn add_returns_number_of_clients_in_room() {
+        let hub = Hub::new();
+        let (tx1, _rx1) = mpsc::unbounded_channel::<String>();
+        let (tx2, _rx2) = mpsc::unbounded_channel::<String>();
+        assert_eq!(hub.add("room", hub.next_id(), tx1), 1);
+        assert_eq!(hub.add("room", hub.next_id(), tx2), 2);
+    }
+
+    #[test]
+    fn broadcast_skips_sender_and_other_rooms() {
+        let hub = Hub::new();
+        let id_a: ClientId = hub.next_id();
+        let id_b: ClientId = hub.next_id();
+        let id_c: ClientId = hub.next_id();
+        let (tx_a, mut rx_a) = mpsc::unbounded_channel::<String>();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel::<String>();
+        let (tx_c, mut rx_c) = mpsc::unbounded_channel::<String>();
+        hub.add("room-a", id_a, tx_a);
+        hub.add("room-a", id_b, tx_b);
+        hub.add("room-b", id_c, tx_c);
+
+        hub.broadcast("room-a", id_a, "hello".to_string());
+
+        assert_eq!(rx_b.try_recv(), Ok("hello".to_string()));
+        assert!(rx_a.try_recv().is_err());
+        assert!(rx_c.try_recv().is_err());
+    }
+
+    #[test]
+    fn remove_last_client_deletes_empty_room() {
+        let hub = Hub::new();
+        let id: ClientId = hub.next_id();
+        let (tx, _rx) = mpsc::unbounded_channel::<String>();
+        hub.add("room", id, tx);
+        hub.remove("room", id);
+
+        let rooms = hub.rooms.lock().unwrap();
+        assert!(!rooms.contains_key("room"));
+    }
+
+    #[test]
+    fn send_event_sends_type_only_json() {
+        let hub = Hub::new();
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        hub.send_event(&tx, "joined");
+        let msg = rx.try_recv().unwrap();
+        assert_eq!(msg, r#"{"type":"joined"}"#);
+    }
+
     async fn body_to_string(resp: Response) -> String {
         use http_body_util::BodyExt as _;
         let collected = resp
@@ -422,4 +439,3 @@ mod tests {
         String::from_utf8_lossy(&collected.to_bytes()).to_string()
     }
 }
-
