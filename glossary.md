@@ -32,8 +32,20 @@ the other's descriptions.
 
 `02-signaling-go` implements one in Go: `/ws?room=…` broadcasts
 `offer` / `answer` / `candidate` JSON to other peers in the same room, and
-serves the static UI at `http://localhost:8080/`. *See:
+serves the static UI at `http://localhost:8080/`. Fan-out uses an embedded
+NATS server (one loopback NATS per Go process) publishing to a per-room
+subject; the browser protocol is unchanged. *See:
 [02-signaling-go](./02-signaling-go).*
+
+### NATS
+A lightweight publish/subscribe messaging system. In `02-signaling-go` the
+NATS server is embedded in the Go binary (`github.com/nats-io/nats-server/v2`)
+and used as the internal signaling bus: each room maps to a NATS subject
+(`webrtc.<base64url(room)>.signal`), and the Go server publishes `offer`,
+`answer`, and `candidate` envelopes there so local peers in the same room
+receive them. Embedding keeps the project a single self-contained binary with
+no external NATS process; connecting several nodes to a shared NATS server is
+the natural path to multi-node signaling. *See: [02-signaling-go](./02-signaling-go).*
 
 ### Secure context
 A browser execution environment required for WebRTC APIs: `https://` origins
@@ -140,7 +152,9 @@ passes the parsed object to `addIceCandidate()`. *See:
 A server-side grouping key (in `02-signaling-go`, the `?room=<room>` query
 parameter). The hub broadcasts `offer`, `answer`, and `candidate` messages only
 to other clients in the same room, so multiple independent WebRTC pairs can
-share one signaling server. *See: [02-signaling-go](./02-signaling-go).*
+share one signaling server. Room names are base64url encoded before being used
+as NATS subjects so characters such as `.`, `*`, and `>` cannot become subject
+tokens or wildcards. *See: [02-signaling-go](./02-signaling-go).*
 
 ### Candidate queueing (`pendingCandidates`)
 Pattern for handling ICE candidates that arrive before `setRemoteDescription()`

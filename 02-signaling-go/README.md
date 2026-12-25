@@ -5,15 +5,23 @@ From the `02-signaling-go` directory:
 
 go run .
 
-First run downloads the dependency:
+First run downloads the dependencies:
 
 github.com/coder/websocket v1.8.17
+github.com/nats-io/nats.go v1.56.0
+github.com/nats-io/nats-server/v2 v2.15.4
 
 The Go server:
 
-- Serves the static UI (`static/index.html`, `static/app.js`) at `http://localhost:8080/`.
+- Serves the static UI embedded at compile time (`//go:embed static`) at `http://localhost:8080/`.
 - Exposes WebSocket signaling at `ws://localhost:8080/ws?room=<room>`.
-- Listens on `:8080` (check the terminal output for `WebRTC signaling server listening on :8080`).
+- Starts an embedded NATS server on loopback (`127.0.0.1:<random port>`) used as the internal signaling bus. Nothing is exposed outside the process, and no external NATS installation is required.
+- Listens on `:8080` (check the terminal output for `WebRTC signaling server listening on :8080` and `Embedded NATS server listening on ...`).
+
+Because the static assets are embedded, the binary can be run from any working directory:
+
+go build -o wrtcsig .
+./wrtcsig   # run from anywhere
 
 Open two browser tabs:
 
@@ -37,7 +45,7 @@ Follow these steps in order.
 2. Negotiate the WebRTC connection automatically
 
    - Click **Create Offer** on Tab A.
-   - Tab A: `Sent SDP offer` — offer and trickle ICE candidates are relayed through the Go server.
+   - Tab A: `Sent SDP offer` — offer and trickle ICE candidates are relayed through the Go server (fan-out via the embedded NATS bus).
    - Tab B: `Received SDP offer` → `Sent SDP answer` → answer and candidates flow back through the server.
    - Wait for `DataChannel opened!` and WebRTC status `connected`.
 
@@ -57,27 +65,35 @@ Follow these steps in order.
 sequenceDiagram
     participant A as Browser A
     participant S as Go Signaling Server
+    participant N as Embedded NATS
     participant B as Browser B
 
     A->>S: ws connect, room=demo
+    S->>N: subscribe webrtc.<room>.signal
     S->>A: joined
     B->>S: ws connect, room=demo
+    S->>N: subscribe webrtc.<room>.signal
     S->>B: peer-present
-    S->>A: peer-joined
+    S->>N: publish peer-joined
+    N->>A: peer-joined (relay)
     A->>S: offer (Create Offer)
-    S->>B: offer (relay)
+    S->>N: publish offer
+    N->>B: offer (relay)
     B->>B: setRemoteDescription(offer)
     B->>B: createAnswer()
     B->>B: setLocalDescription(answer)
     B->>S: answer (relay)
-    S->>A: answer (relay)
+    S->>N: publish answer
+    N->>A: answer (relay)
     A->>A: setRemoteDescription(answer)
 
     loop ICE candidates (trickle)
         A->>S: candidate
-        S->>B: candidate (relay)
+        S->>N: publish candidate
+        N->>B: candidate (relay)
         B->>S: candidate
-        S->>A: candidate (relay)
+        S->>N: publish candidate
+        N->>A: candidate (relay)
     end
 
     Note over A,B: ICE connectivity checks
@@ -91,6 +107,8 @@ sequenceDiagram
 Unlike `01-browser-hello`, where you copy-paste SDP blobs between tabs by hand, this chapter automates signaling through the Go server:
 
 - **Room-scoped relay.** Clients connect to `/ws?room=<room>` (room must be 1–64 characters). The hub forwards `offer`, `answer`, and `candidate` messages only to other clients in the same room. Unknown message types are ignored.
+- **Embedded NATS fan-out.** Instead of writing directly to each peer's WebSocket, the Go server publishes each signal to a NATS subject derived from the room (`webrtc.<base64url(room)>.signal`). A single NATS subscription per room per node forwards the message to every local client except the sender (identified by an opaque `sender` field in the internal envelope). The browser still sees the original `{ "type": "...", "data": ... }` format — the NATS envelope is internal only.
+- **Room name encoding.** Room names are base64url encoded before being placed in a NATS subject so characters such as `.`, `*`, and `>` from user input cannot become NATS subject tokens or wildcards. Two different rooms never receive each other's messages.
 - **Trickle ICE.** As soon as `pc.onicecandidate` fires, the local tab sends `{ type: "candidate", data: event.candidate.toJSON() }` to the server. Candidates are relayed immediately rather than waiting for ICE gathering to finish — this is the real trickle-ICE example (01 still waits for “Gathering complete” before copying).
 - **Candidate queueing.** A remote candidate can arrive before `pc.remoteDescription` is set. Incoming candidates are queued in `pendingCandidates`, and `processPendingCandidates()` drains them right after `setRemoteDescription(offer/answer)` completes.
 - **Lifecycle events.** The server sends `joined`, `peer-joined`, `peer-present`, and `peer-left` so the UI can enable/disable **Create Offer** and show peer presence.
@@ -100,21 +118,25 @@ Unlike `01-browser-hello`, where you copy-paste SDP blobs between tabs by hand, 
 
 Both tabs load `static/app.js`; the Go side is a pure signaling relay with no WebRTC of its own.
 
-| Component | Lines | Purpose |
-|---|---|---|
-| `Message` struct | 14–17 | JSON wire format: `{ type: string; data: json.RawMessage }`. |
-| `Client` | 19–23 | Holds a WebSocket connection and its room; `writeMu` serializes writes. |
-| `Hub` | 25–28 | Rooms map; `Add`, `Remove`, `Broadcast` guarded by `mu`. |
-| `NewHub` | 30–34 | Constructor with empty rooms map. |
-| `Hub.Add` | 37–48 | Puts client into its room; returns current room size. |
-| `Hub.Remove` | 51–61 | Deletes client from room; deletes empty room entry. |
-| `Hub.Broadcast` | 64–90 | Copies recipients (excluding sender) under lock, then writes to each with a 5 s timeout. |
-| `Client.Write` | 92–97 | Mutex-serialized `websocket.Write` of text frames. |
-| `Client.SendEvent` | 100–116 | Marshals and sends a server-generated event (`joined`, `peer-left`, …). |
-| `hub.HandleWebSocket` | 118–188 | Validates room, accepts connection, sets read limit, adds client, sends `joined`/`peer-joined`/`peer-present`, then reads messages: forwards `offer`/`answer`/`candidate`, ignores others; deferred cleanup sends `peer-left`. |
-| `main` | 190–203 | Registers `/ws`, serves `./static` at `/`, starts `http.ListenAndServe(":8080", nil)`. |
+| Component | File | Lines | Purpose |
+|---|---|---|---|
+| `Message` struct | main.go | 14–17 | JSON wire format: `{ type: string; data: json.RawMessage }`. |
+| `Envelope` | nats.go | 13–17 | Internal NATS message: `{ sender, type, data }`. Browser never sees `sender`. |
+| `Client` | main.go | 20–29 | Holds a WebSocket connection, its room, a unique `id`, and `writeMu`. |
+| `Hub` | main.go | 27–33 | Rooms map plus the NATS connection and per-room subscriptions. |
+| `NewHub` | main.go | 34–41 | Constructor wiring the NATS connection into the hub. |
+| `Hub.Add` | main.go | 45–66 | Puts client into its room; ensures one NATS subscription per room; returns local room size. |
+| `Hub.Remove` | main.go | 69–88 | Deletes client from room; deletes empty room entry and tears down its NATS subscription. |
+| `Hub.publish` | main.go | 91–112 | Marshals an `Envelope` and publishes to the room's NATS subject. |
+| `Hub.handleNATSMessage` | main.go | 116–156 | NATS callback: forwards the browser payload to local room clients except the sender. |
+| `Client.Write` | main.go | 158–164 | Mutex-serialized `websocket.Write` of text frames. |
+| `Client.SendEvent` | main.go | 166–176 | Marshals and sends a server-generated event (`joined`, `peer-present`). |
+| `Hub.HandleWebSocket` | main.go | 178–249 | Validates room, accepts connection, sets read limit, adds client, sends `joined`/`peer-joined`/`peer-present`, then reads messages: publishes `offer`/`answer`/`candidate` via NATS, ignores others; deferred cleanup sends `peer-left`. |
+| `run` | main.go | 251–276 | Starts embedded NATS, builds the embedded static FS, registers `/ws` and `/`, serves `:8080`. |
+| `main` | main.go | 278–282 | Calls `run()` and fatals on error. |
+| `staticFS` / `StaticSub` | embed.go | 8–17 | `//go:embed static` and `fs.Sub(staticFS, "static")` for serving embedded assets. |
 
-Every hub method holds its mutex only while inspecting/mutating shared maps; `Broadcast` unlocks before writing to clients to avoid holding `mu` across network I/O.
+Every hub method holds its mutex only while inspecting/mutating shared maps; WebSocket writes happen outside the lock to avoid holding `mu` across network I/O. NATS publishes are non-blocking from the caller's perspective.
 
 ## Code flow in static/app.js
 
@@ -143,7 +165,10 @@ Event-driven flow (no button):
 | | 01-browser-hello | 02-signaling-go |
 |---|---|---|
 | Signaling | Manual copy-paste of SDP blobs between tabs | Automatic via Go WebSocket signaling server |
+| Internal fan-out | In-memory hub writes directly to each client | Embedded NATS pub/sub per room |
+| Static assets | Served from `./static` at runtime | Compiled into the binary (`//go:embed static`) |
 | ICE model | Wait for gathering to complete, then copy full SDP | Trickle ICE: candidates relayed as they arrive |
-| Server | Simple local HTTP server (`python3 -m http.server`) | Go server (`coder/websocket`) at `:8080` |
+| Server | Simple local HTTP server (`python3 -m http.server`) | Go server (`coder/websocket` + embedded NATS) at `:8080` |
 | UI flow | Four manual steps (offer, accept offer, accept answer, send) | Connect to room → Create Offer → send |
 | Room concept | None (any two tabs pair implicitly) | `?room=<room>` scopes which peers exchange messages |
+| Binary scope | N/A | Single self-contained binary; runnable from any directory |

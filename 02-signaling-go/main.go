@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/nats-io/nats.go"
 )
 
 type Message struct {
@@ -19,21 +20,28 @@ type Message struct {
 type Client struct {
 	conn    *websocket.Conn
 	room    string
+	id      string
 	writeMu sync.Mutex
 }
 
 type Hub struct {
 	mu    sync.Mutex
 	rooms map[string]map[*Client]bool
+	nc    *nats.Conn
+	subs  map[string]*nats.Subscription // room -> subscription (one per node per room)
 }
 
-func NewHub() *Hub {
+func NewHub(nc *nats.Conn) *Hub {
 	return &Hub{
 		rooms: make(map[string]map[*Client]bool),
+		nc:    nc,
+		subs:  make(map[string]*nats.Subscription),
 	}
 }
 
-// Add a client to a room.
+// Add registers a client in its room and ensures a NATS subscription exists
+// for that room (one per Go node). Returns the number of local clients in the
+// room after the add.
 func (h *Hub) Add(c *Client) int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -41,48 +49,114 @@ func (h *Hub) Add(c *Client) int {
 	if h.rooms[c.room] == nil {
 		h.rooms[c.room] = make(map[*Client]bool)
 	}
-
 	h.rooms[c.room][c] = true
+	count := len(h.rooms[c.room])
 
-	return len(h.rooms[c.room])
+	if h.subs[c.room] == nil && h.nc != nil {
+		sub, err := h.nc.Subscribe(roomSubject(c.room), h.handleNATSMessage)
+		if err != nil {
+			log.Printf("NATS subscribe error for room %q: %v", c.room, err)
+		} else {
+			h.subs[c.room] = sub
+		}
+	}
+
+	return count
 }
 
-// Remove a client from its room.
+// Remove unregisters a client from its room and tears down the room's NATS
+// subscription when no local clients remain.
 func (h *Hub) Remove(c *Client) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	clients := h.rooms[c.room]
+	if clients == nil {
+		return
+	}
+
 	delete(clients, c)
 
 	if len(clients) == 0 {
 		delete(h.rooms, c.room)
+		if sub := h.subs[c.room]; sub != nil {
+			sub.Unsubscribe()
+			delete(h.subs, c.room)
+		}
 	}
 }
 
-// Forward a message to every other client in the room.
-func (h *Hub) Broadcast(sender *Client, data []byte) {
-	h.mu.Lock()
-
-	var recipients []*Client
-
-	for client := range h.rooms[sender.room] {
-		if client != sender {
-			recipients = append(recipients, client)
-		}
+// publish sends a signal to the NATS subject for a room. senderID is the id
+// of the originating client, or empty for server-generated signals.
+func (h *Hub) publish(room, msgType string, data []byte, senderID string) {
+	if h.nc == nil {
+		return
 	}
 
+	env := Envelope{
+		Sender: senderID,
+		Type:   msgType,
+		Data:   data,
+	}
+
+	buf, err := json.Marshal(env)
+	if err != nil {
+		log.Printf("marshal NATS envelope: %v", err)
+		return
+	}
+
+	if err := h.nc.Publish(roomSubject(room), buf); err != nil {
+		log.Printf("NATS publish error: %v", err)
+	}
+}
+
+// forwardPayload builds the browser-facing WebSocket message from a NATS
+// envelope. The envelope already carries `type` at the top level, so we
+// forward only `Data` as the message data — passing the whole client message
+// here would double-wrap the signal and break setRemoteDescription.
+func forwardPayload(env Envelope) ([]byte, error) {
+	return json.Marshal(Message{
+		Type: env.Type,
+		Data: env.Data,
+	})
+}
+
+// handleNATSMessage is the NATS subscription callback. It forwards the
+// browser-facing payload to every local client in the room except the
+// originating client (identified by Envelope.Sender).
+func (h *Hub) handleNATSMessage(m *nats.Msg) {
+	var env Envelope
+	if err := json.Unmarshal(m.Data, &env); err != nil {
+		log.Printf("Invalid NATS envelope: %v", err)
+		return
+	}
+
+	room, ok := roomFromSubject(m.Subject)
+	if !ok {
+		log.Printf("Unknown NATS subject: %s", m.Subject)
+		return
+	}
+
+	h.mu.Lock()
+	clients := h.rooms[room]
+	var recipients []*Client
+	for c := range clients {
+		if c.id != env.Sender {
+			recipients = append(recipients, c)
+		}
+	}
 	h.mu.Unlock()
 
-	for _, client := range recipients {
-		ctx, cancel := context.WithTimeout(
-			context.Background(),
-			5*time.Second,
-		)
+	payload, err := forwardPayload(env)
+	if err != nil {
+		log.Printf("marshal forward message: %v", err)
+		return
+	}
 
-		err := client.Write(ctx, data)
+	for _, c := range recipients {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := c.Write(ctx, payload)
 		cancel()
-
 		if err != nil {
 			log.Printf("Forward error: %v", err)
 		}
@@ -96,20 +170,14 @@ func (c *Client) Write(ctx context.Context, data []byte) error {
 	return c.conn.Write(ctx, websocket.MessageText, data)
 }
 
-// Send a server-generated event.
+// SendEvent sends a server-generated event to this client only.
 func (c *Client) SendEvent(event string) error {
-	data, err := json.Marshal(Message{
-		Type: event,
-	})
-
+	data, err := json.Marshal(Message{Type: event})
 	if err != nil {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(
-		context.Background(),
-		5*time.Second,
-	)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	return c.Write(ctx, data)
@@ -137,6 +205,7 @@ func (h *Hub) HandleWebSocket(
 	client := &Client{
 		conn: conn,
 		room: room,
+		id:   newConnectionID(),
 	}
 
 	count := h.Add(client)
@@ -147,8 +216,7 @@ func (h *Hub) HandleWebSocket(
 			websocket.StatusNormalClosure,
 			"Leaving room",
 		)
-
-		h.Broadcast(client, []byte(`{"type":"peer-left"}`))
+		h.publish(client.room, "peer-left", nil, "")
 	}()
 
 	log.Printf("Client joined room %q (%d peers)", room, count)
@@ -156,9 +224,10 @@ func (h *Hub) HandleWebSocket(
 	// Tell this client that it has joined.
 	client.SendEvent("joined")
 
-	// Tell existing clients about the new peer.
+	// Tell other clients about the new peer via NATS; tell this client that a
+	// peer is already present.
 	if count > 1 {
-		h.Broadcast(client, []byte(`{"type":"peer-joined"}`))
+		h.publish(client.room, "peer-joined", nil, client.id)
 		client.SendEvent("peer-present")
 	}
 
@@ -178,8 +247,11 @@ func (h *Hub) HandleWebSocket(
 
 		switch msg.Type {
 		case "offer", "answer", "candidate":
-			// Forward the original JSON without interpreting it.
-			h.Broadcast(client, data)
+			// Relay the inner payload only. `data` is the whole client
+			// message {type, data}; forwarding it would double-wrap the
+			// signal, so we send msg.Data so the receiver gets
+			// {type, data} exactly as the browser expects.
+			h.publish(client.room, msg.Type, msg.Data, client.id)
 
 		default:
 			log.Printf("Ignoring unsupported message type: %s", msg.Type)
@@ -187,17 +259,35 @@ func (h *Hub) HandleWebSocket(
 	}
 }
 
-func main() {
-	hub := NewHub()
+func run() error {
+	ns, nc, err := NewEmbeddedNATS()
+	if err != nil {
+		return err
+	}
+	defer ns.Shutdown()
+	defer nc.Close()
+
+	hub := NewHub(nc)
+
+	staticSub, err := StaticSub()
+	if err != nil {
+		return err
+	}
 
 	http.HandleFunc("/ws", hub.HandleWebSocket)
 
 	http.Handle(
 		"/",
-		http.FileServer(http.Dir("./static")),
+		http.FileServer(http.FS(staticSub)),
 	)
 
 	log.Println("WebRTC signaling server listening on :8080")
 
-	log.Fatal(http.ListenAndServe(":8080", nil))
+	return http.ListenAndServe(":8080", nil)
+}
+
+func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
 }
