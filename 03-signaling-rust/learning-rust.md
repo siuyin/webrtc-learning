@@ -17,12 +17,13 @@ source. Sections follow the file top to bottom.
 4. [Lines 39–111 — `impl Hub` (all six methods plus `recipients`)](#4-lines-39-111-impl-hub-all-six-methods-plus-recipients)
 5. [Lines 117–120 — `ConnectParams`](#5-lines-117-120-connectparams)
 6. [Lines 122–134 — `websocket_handler`](#6-lines-122-134-websocket_handler)
-7. [Lines 140–245 — `handle_socket`](#7-lines-140-245-handle_socket)
-8. [Lines 294–308 — `main`](#8-lines-294-308-main)
-9. [Ownership map: one message end to end](#9-ownership-map-one-message-end-to-end)
-10. [Error handling in this file](#10-error-handling-in-this-file)
-11. [Quick syntax reference](#11-quick-syntax-reference)
-12. [Embedded static assets & tests](#12-embedded-static-assets--tests)
+7. [Lines 142–201 — `Signal`, `Flow`, `classify_signal`, `handle_incoming`](#7-lines-142-201-signal-flow-classify_signal-handle_incoming)
+8. [Lines 203–256 — `handle_socket`](#8-lines-203-256-handle_socket)
+9. [Lines 306–318 — `main`](#9-lines-306-318-main)
+10. [Ownership map: one message end to end](#10-ownership-map-one-message-end-to-end)
+11. [Error handling in this file](#11-error-handling-in-this-file)
+12. [Quick syntax reference](#12-quick-syntax-reference)
+13. [Embedded static assets & tests](#13-embedded-static-assets--tests)
 
 ---
 
@@ -395,26 +396,118 @@ the closure may outlive the calling function (it runs when the WebSocket
 actually upgrades). Go goroutines capture by reference implicitly; Rust
 makes the capture mode explicit.
 
+## 7. Lines 142–201 — `Signal`, `Flow`, `classify_signal`, `handle_incoming`
+
+The incoming half of the select loop used to nest four `match` levels deep.
+It is now split into three small pieces:
+
+- `Signal` — what a parsed JSON frame means (`Relay` or `Unsupported`).
+- `classify_signal` — a pure function that classifies a JSON text frame.
+- `Flow` — whether to keep going (`Continue`) or end the connection (`Stop`).
+- `handle_incoming` — handles one incoming frame and returns a `Flow`.
+
+Splitting them apart makes each piece easy to test in isolation (see the
+tests in Section 13c) and keeps the `select!` loop itself short.
+
+```rust
+/// Classification of a parsed JSON text frame.
+#[derive(Debug, PartialEq, Eq)]
+enum Signal {
+    /// A signal worth relaying to other peers (`offer`, `answer`, `candidate`).
+    Relay,
+    /// A message we log but do not relay. Holds the type string when present.
+    Unsupported(Option<String>),
+}
+
+/// Classify a JSON text frame: `Relay` for `offer`/`answer`/`candidate`,
+/// `Unsupported` for anything else.
+fn classify_signal(json: &str) -> Result<Signal, serde_json::Error> {
+    let value: serde_json::Value = serde_json::from_str(json)?;
+
+    match value["type"].as_str() {
+        Some("offer") | Some("answer") | Some("candidate") => Ok(Signal::Relay),
+        Some(other) => Ok(Signal::Unsupported(Some(other.to_string()))),
+        None => Ok(Signal::Unsupported(None)),
+    }
+}
+
+/// What to do after handling an incoming WebSocket frame.
+#[derive(Debug, PartialEq, Eq)]
+enum Flow {
+    Continue,
+    Stop,
+}
+
+/// Handle one incoming frame from the browser.
+///
+/// Returns `Flow::Stop` when the connection should end (close frame, stream
+/// end, or transport error), otherwise `Flow::Continue`.
+fn handle_incoming(
+    incoming: Option<Result<Message, axum::Error>>,
+    hub: &Hub,
+    room: &str,
+    id: ClientId,
+) -> Flow {
+    match incoming {
+        Some(Ok(Message::Text(text))) => {
+            let data = text.to_string();
+
+            match classify_signal(&data) {
+                Ok(Signal::Relay) => hub.broadcast(room, id, data),
+                Ok(Signal::Unsupported(other)) => {
+                    println!("Client {} sent unsupported message: {:?}", id, other);
+                }
+                Err(error) => {
+                    println!("Invalid JSON from client {}: {}", id, error);
+                }
+            }
+
+            Flow::Continue
+        }
+        Some(Ok(Message::Close(_))) | None => Flow::Stop,
+        Some(Ok(_)) => Flow::Continue, // Ignore binary, ping and pong messages.
+        Some(Err(error)) => {
+            println!("WebSocket error for client {}: {}", id, error);
+            Flow::Stop
+        }
+    }
+}
+```
+
+| Line | Code | What it means | Go comparison |
+|---|---|---|---|
+| 142–147 | `enum Signal { Relay, Unsupported(Option<String>) }` | Sum type: a frame is either worth relaying or not. | Interface + type switch, but exhaustive at compile time. |
+| 151–159 | `fn classify_signal(json: &str) -> Result<Signal, serde_json::Error>` | Parses JSON and matches on `value["type"]`. `offer`/`answer`/`candidate` → `Relay`; anything else → `Unsupported`. | `json.Unmarshal` then a type-assert + switch on the `type` string. |
+| 163–166 | `enum Flow { Continue, Stop }` | Whether `handle_socket` should keep looping or break out. | A boolean or sentinel, but named and exhaustive. |
+| 172–201 | `fn handle_incoming(incoming, hub, room, id) -> Flow` | Matches on the frame: relay `Signal::Relay`, log unsupported/invalid, stop on close/stream-end/error, ignore binary/ping/pong. | A `switch` on the WebSocket message type with a `continue`/`break` decision. |
+
+**Why split it out?** The old `select!` arm crammed JSON parsing, type
+matching, logging, and broadcast into four nested `match`es. Now the select
+arm is just `if handle_incoming(...) == Flow::Stop { break; }`, and the
+classification logic is a pure function you can unit-test without a WebSocket
+or a hub.
+
 ---
 
-## 7. Lines 136–241 — `handle_socket`
+## 8. Lines 203–256 — `handle_socket`
 
 This is the heart of the file. It registers the client, sends lifecycle
 events, then runs one `loop { tokio::select! { ... } }` that fuses the
 reader and writer into a single task (Go would use two goroutines plus a
 select).
 
-### Setup (lines 136–158)
+### Setup (lines 203–225)
 
 ```rust
 async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, room: String) {
     let id = hub.next_id();
 
-    // Each client gets an outgoing message queue.
-    let (tx, mut rx): (ClientSender, _) = mpsc::unbounded_channel::<String>();
+    // Queue of messages waiting to be sent to this client's browser.
+    let (to_client_tx, mut to_client_rx): (ClientSender, _) =
+        mpsc::unbounded_channel::<String>();
 
     // Register the client.
-    let count = hub.add(&room, id, tx.clone());
+    let count = hub.add(&room, id, to_client_tx.clone());
 
     println!(
         "Client {} joined room '{}' ({} peers)",
@@ -422,103 +515,51 @@ async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, room: String) {
     );
 
     // Notify this client.
-    hub.send_event(&tx, "joined");
+    hub.send_event(&to_client_tx, "joined");
 
     // Notify existing clients.
     if count > 1 {
         hub.broadcast(&room, id, json!({"type": "peer-joined"}).to_string());
 
-        hub.send_event(&tx, "peer-present");
+        hub.send_event(&to_client_tx, "peer-present");
     }
 
     // Split WebSocket into independent reader/writer halves.
-    let (mut sender, mut receiver) = socket.split();
+    let (mut ws_sender, mut ws_receiver) = socket.split();
 ```
 
 | Line | Code | What it means | Go comparison |
 |---|---|---|---|
-| 136–137 | `async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, room: String)` | Takes ownership of `socket`, `hub` (clone of the `Arc`), `room`. | A handler func; `Arc<Hub>` is like passing `*Hub` but with ref counting. |
-| 138 | `let id = hub.next_id();` | Allocate unique `ClientId`. | Atomic counter increment. |
-| 140 | `let (tx, mut rx): (ClientSender, _) = ...` | Create channel: `tx` sends, `rx` receives. `tx` is `ClientSender`. `mut` because we'll call `.recv()` which mutates the receiver. | `tx := make(chan string); rx := tx` — same channel split into send/receive halves. `mut` needed because receiving advances internal state. |
-| 143 | `let count = hub.add(&room, id, tx.clone());` | Register; clone `tx` so the hub keeps a sender while we keep `tx` too. | Passing the channel to the hub; both sides hold a reference. |
-| 145 | `println!(...)` | Macro with format string. Note: `println!` can panic on write error; fine for a demo server. | `fmt.Printf` / `log.Printf` |
-| 148 | `hub.send_event(&tx, "joined");` | Send `{"type": "joined"}` to ourselves. | Writing to our own channel. |
-| 151–155 | `if count > 1 { broadcast peer-joined; send_event peer-present; }` | Tell others a new peer arrived; tell ourselves someone else is here. | Same fan-out as the Go server in 02. |
-| 158 | `let (mut sender, mut receiver) = socket.split();` | Split the WebSocket into independent send/receive halves so we can use them in `select!`. | In Go you'd read and write the same `conn` from two goroutines. |
+| 203–204 | `async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, room: String)` | Takes ownership of `socket`, `hub` (clone of the `Arc`), `room`. | A handler func; `Arc<Hub>` is like passing `*Hub` but with ref counting. |
+| 205 | `let id = hub.next_id();` | Allocate unique `ClientId`. | Atomic counter increment. |
+| 207 | `let (to_client_tx, mut to_client_rx): (ClientSender, _) = ...` | Per-client queue: `to_client_tx` sends into the queue, `to_client_rx` receives from it. The hub keeps a clone of `to_client_tx` so other clients can queue messages for us. | `to_client_tx := make(chan string)`; hub holds a clone. `mut` because receiving advances internal state. |
+| 210 | `let count = hub.add(&room, id, to_client_tx.clone());` | Register; clone `to_client_tx` so the hub keeps a sender while we keep `to_client_tx` too. | Passing the channel to the hub; both sides hold a reference. |
+| 212 | `println!(...)` | Macro with format string. Note: `println!` can panic on write error; fine for a demo server. | `fmt.Printf` / `log.Printf` |
+| 215 | `hub.send_event(&to_client_tx, "joined");` | Send `{"type": "joined"}` to ourselves via the queue. | Writing to our own channel. |
+| 218–222 | `if count > 1 { broadcast peer-joined; send_event peer-present; }` | Tell others a new peer arrived; tell ourselves someone else is here. | Same fan-out as the Go server in 02. |
+| 227 | `let (mut ws_sender, mut ws_receiver) = socket.split();` | Split the WebSocket into independent send/receive halves so we can use them in `select!`. | In Go you'd read and write the same `conn` from two goroutines. |
 
-### The select loop (lines 161–232)
+### The select loop (lines 229–248)
 
 ```rust
-    // Process incoming and outgoing messages concurrently.
+    // Wait for the next event from either the browser or the outgoing queue.
     loop {
         tokio::select! {
 
-            // Messages arriving from the browser.
-            incoming = receiver.next() => {
-                match incoming {
-
-                    Some(Ok(Message::Text(text))) => {
-                        let data = text.to_string();
-
-                        match serde_json::from_str::<serde_json::Value>(&data) {
-                            Ok(value) => {
-                                match value["type"].as_str() {
-                                    Some("offer")
-                                    | Some("answer")
-                                    | Some("candidate") => {
-                                        hub.broadcast(
-                                            &room,
-                                            id,
-                                            data,
-                                        );
-                                    }
-
-                                    other => {
-                                        println!(
-                                            "Client {} sent unsupported message: {:?}",
-                                            id, other
-                                        );
-                                    }
-                                }
-                            }
-
-                            Err(error) => {
-                                println!(
-                                    "Invalid JSON from client {}: {}",
-                                    id, error
-                                );
-                            }
-                        }
-                    }
-
-                    Some(Ok(Message::Close(_))) | None => {
-                        break;
-                    }
-
-                    Some(Ok(_)) => {
-                        // Ignore binary, ping and pong messages.
-                    }
-
-                    Some(Err(error)) => {
-                        println!(
-                            "WebSocket error for client {}: {}",
-                            id, error
-                        );
-                        break;
-                    }
+            // Browser -> server: a frame arrived from the browser.
+            frame = ws_receiver.next() => {
+                if handle_incoming(frame, &hub, &room, id) == Flow::Stop {
+                    break;
                 }
             }
 
-            // Messages queued for this browser.
-            outgoing = rx.recv() => {
-                match outgoing {
-                    Some(data) => {
-                        if sender.send(Message::Text(data.into())).await.is_err() {
-                            break;
-                        }
-                    }
-
-                    None => break,
+            // Server -> browser: a queued message is ready to send.
+            queued = to_client_rx.recv() => {
+                let Some(message) = queued else {
+                    break;
+                };
+                if ws_sender.send(Message::Text(message.into())).await.is_err() {
+                    break;
                 }
             }
         }
@@ -527,23 +568,11 @@ async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, room: String) {
 
 | Line(s) | Code | What it means | Go comparison |
 |---|---|---|---|
-| 162 | `loop {` | Infinite loop. | `for {` |
-| 163 | `tokio::select! { ... }` | Wait on multiple async channels; whichever completes first runs its branch. | `select { case ... }` — but async-aware; branches are async blocks. |
-| 166 | `incoming = receiver.next() => { ... }` | Branch A: wait for a message from the browser. `receiver.next()` yields `Option<Result<Message, Error>>`. | `case msg, err := <-conn.ReadMessage()` — but note `receiver` here is the *split WebSocket receive half*. |
-| 167 | `match incoming {` | Pattern-match on `Option<Result<...>>`. Exhaustive: every arm must be covered. | `switch msg, err := ...; { ... }` but exhaustive and expression-based. |
-| 169 | `Some(Ok(Message::Text(text))) => {` | Arm for a successful text frame. `text` binds the payload. | `case msg, err := ...; if err == nil || msg.Type == TextMessage` |
-| 170 | `let data = text.to_string();` | Convert the axum `Message` text to an owned `String`. | `data := string(msg.Payload)` |
-| 172 | `match serde_json::from_str::<serde_json::Value>(&data) {` | Parse JSON into a dynamic `Value`; turbofish `<serde_json::Value>` tells serde which type to produce. | `var value any; json.Unmarshal([]byte(data), &value)` |
-| 174–177 | `match value["type"].as_str() { ... }` | Index into the JSON object (returns `Value`), try to read as string. Match on `Some("offer") | Some("answer") | Some("candidate")` (or-patterns) vs `other =>` catch-all. | Type-assert + switch on string; Go needs manual `if v, ok := value["type"].(string); ok { switch v { ... } }`. Rust's `match` is exhaustive: `other` covers all remaining strings. |
-| 178–182 | `hub.broadcast(&room, id, data);` | Relay the raw JSON text to other peers. `data` moves into `broadcast`. | `h.broadcast(room, id, data)` |
-| 184–189 | `other => { ... }` | Catch-all for unsupported message types: log and keep running. | `default:` with logging |
-| 191–196 | `Err(error) => { println!(...) }` | JSON parse error: log and keep running. | `if err != nil { log.Printf(...); continue }` |
-| 198–200 | `Some(Ok(Message::Close(_))) | None => { break; }` | Or-pattern: close frame OR stream ended → exit loop. | `case err == io.EOF` / close frame handling |
-| 202–204 | `Some(Ok(_)) => { /* ignore binary, ping, pong */ }` | Catch-all for other message types. | `default:` |
-| 206–212 | `Some Err(error) => { ... break; }` | WebSocket transport error: log and exit. | Error handling on read |
-| 215 | `outgoing = rx.recv() => { ... }` | Branch B: wait for a message queued for this browser. `rx.recv()` yields `Option<String>`; `None` means all senders dropped (channel closed). | `case data := <-tx:` where `tx` is the channel to this browser |
-| 217–220 | `if sender.send(Message::Text(data.into())).await.is_err() { break; }` | Wrap as text frame, `.await` the async send, break if socket closed. `data.into()` converts `String` → `Message::Text`. | `conn.WriteMessage(TextMessage, []byte(data))` with error check |
-| 222 | `None => break,` | Channel closed → exit. | `case <-ctx.Done()` / channel closed |
+| 229 | `loop {` | Infinite loop. | `for {` |
+| 230 | `tokio::select! { ... }` | Wait on multiple async channels; whichever completes first runs its branch. | `select { case ... }` — but async-aware; branches are async blocks. |
+| 232 | `if handle_incoming(frame, &hub, &room, id) == Flow::Stop { break; }` | Delegate the whole incoming-frame decision to `handle_incoming`; break when it returns `Flow::Stop`. | A helper that returns `continue`/`break`. |
+| 239 | `let Some(message) = queued else { break; }` | `let...else`: if the channel closed (`None`), exit; otherwise bind `message`. | `case message, ok := <-ch; if !ok { break }` |
+| 243 | `if ws_sender.send(Message::Text(message.into())).await.is_err() { break; }` | Wrap as text frame, `.await` the async send, break if socket closed. `message.into()` converts `String` → `Message::Text`. | `conn.WriteMessage(TextMessage, []byte(message))` with error check |
 
 **`select!` vs goroutines**: Go would spawn two goroutines (reader loop,
 writer loop) sharing the connection. Rust fuses them into one `select!`
@@ -552,7 +581,7 @@ synchronization. The downside: `select!` can drop the *other* branch's
 future when one completes (cancellation safety), which is fine here because
 we `break` out of the outer `loop` anyway, restarting `select!` fresh.
 
-### Cleanup (lines 235–241)
+### Cleanup (lines 250–256)
 
 ```rust
     // Clean up when the connection ends.
@@ -568,13 +597,13 @@ we `break` out of the outer `loop` anyway, restarting `select!` fresh.
 
 | Line(s) | Code | What it means | Go comparison |
 |---|---|---|---|
-| 236 | `hub.remove(&room, id);` | Deregister; drop empty room. | `delete(h.rooms[room], id)` |
-| 238 | `hub.broadcast(... "peer-left" ...)` | Tell remaining peers we're gone. | Same fan-out |
-| 240–241 | `println!(...)` | Log departure. | `log.Printf` |
+| 251 | `hub.remove(&room, id);` | Deregister; drop empty room. | `delete(h.rooms[room], id)` |
+| 253 | `hub.broadcast(... "peer-left" ...)` | Tell remaining peers we're gone. | Same fan-out |
+| 255–256 | `println!(...)` | Log departure. | `log.Printf` |
 
 ---
 
-## 8. Lines 290–310 — `main`
+## 9. Lines 306–318 — `main`
 
 ```rust
 #[tokio::main]
@@ -602,16 +631,16 @@ async fn main() {
 
 | Line(s) | Code | What it means | Go comparison |
 |---|---|---|---|
-| 290 | `#[tokio::main]` | Attribute macro: sets up the Tokio async runtime and runs `async fn main` on it. | Go has a built-in runtime; Rust needs an explicit one (`tokio`). |
-| 291 | `async fn main() {` | Async entry point. | `func main()` — but body can `.await`. |
-| 292 | `let hub = Arc::new(Hub::new());` | Wrap `Hub` in an atomically reference-counted pointer so multiple tasks can share it. | `hub := &Hub{}` (shared pointer implicit); Rust makes sharing explicit via `Arc`. |
-| 294–297 | `Router::new().route(...).fallback_service(...).with_state(hub)` | Build the axum router: `/ws` → handler, everything else → serve embedded assets via `static_handler`, attach `hub` as state. | `mux := http.NewServeMux(); mux.HandleFunc("/ws", ...); mux.Handle("/", http.FileServer(...))` |
-| 295 | `.route("/ws", get(websocket_handler))` | Route GET `/ws` to the handler. | `mux.HandleFunc("/ws", handler)` |
-| 296 | `.fallback_service(get(static_handler))` | Serve files compiled into the binary via `include_dir` for unmatched routes. Runs from any directory (assets embedded at compile time). | `http.FileServer(http.Dir("static"))` |
-| 297 | `.with_state(hub)` | Make `hub` available to extractors as `State<Arc<Hub>>`. | Closing over `hub` in handlers; axum passes it via request state. |
-| 299–303 | `TcpListener::bind("0.0.0.0:8080").await.unwrap()` | Bind to port 8080 on all interfaces. `.await` the async bind; `unwrap()` panics on failure. | `net.Listen("tcp", ":8080")` + `if err != nil` |
-| 305 | `println!(...)` | Startup log. | `log.Printf` |
-| 307–309 | `axum::serve(listener, app).await.unwrap()` | Serve forever. | `http.Serve(listener, mux)` |
+| 306 | `#[tokio::main]` | Attribute macro: sets up the Tokio async runtime and runs `async fn main` on it. | Go has a built-in runtime; Rust needs an explicit one (`tokio`). |
+| 307 | `async fn main() {` | Async entry point. | `func main()` — but body can `.await`. |
+| 308 | `let hub = Arc::new(Hub::new());` | Wrap `Hub` in an atomically reference-counted pointer so multiple tasks can share it. | `hub := &Hub{}` (shared pointer implicit); Rust makes sharing explicit via `Arc`. |
+| 310–313 | `Router::new().route(...).fallback_service(...).with_state(hub)` | Build the axum router: `/ws` → handler, everything else → serve embedded assets via `static_handler`, attach `hub` as state. | `mux := http.NewServeMux(); mux.HandleFunc("/ws", ...); mux.Handle("/", http.FileServer(...))` |
+| 311 | `.route("/ws", get(websocket_handler))` | Route GET `/ws` to the handler. | `mux.HandleFunc("/ws", handler)` |
+| 312 | `.fallback_service(get(static_handler))` | Serve files compiled into the binary via `include_dir` for unmatched routes. Runs from any directory (assets embedded at compile time). | `http.FileServer(http.Dir("static"))` |
+| 313 | `.with_state(hub)` | Make `hub` available to extractors as `State<Arc<Hub>>`. | Closing over `hub` in handlers; axum passes it via request state. |
+| 315–319 | `TcpListener::bind("0.0.0.0:8080").await.unwrap()` | Bind to port 8080 on all interfaces. `.await` the async bind; `unwrap()` panics on failure. | `net.Listen("tcp", ":8080")` + `if err != nil` |
+| 321 | `println!(...)` | Startup log. | `log.Printf` |
+| 323–325 | `axum::serve(listener, app).await.unwrap()` | Serve forever. | `http.Serve(listener, mux)` |
 
 **`unwrap()`**: Rust's `unwrap()` panics if the `Result` is `Err`. Go's
 equivalent is `log.Fatalf` on error. This file uses `unwrap()` at startup
@@ -620,25 +649,25 @@ errors with `?` or match on `Err`.
 
 ---
 
-## 9. Ownership map: one message end to end
+## 10. Ownership map: one message end to end
 
 Trace a chat message from Peer A's browser to Peer B's browser:
 
 | Step | Code | What happens to ownership |
 |---|---|---|
-| Browser A sends JSON text | `receiver.next()` → `Some(Ok(Message::Text(text)))` | `text` is an owned `String` moved out of the `Message` enum. |
+| Browser A sends JSON text | `ws_receiver.next()` → `Some(Ok(Message::Text(text)))` | `text` is an owned `String` moved out of the `Message` enum. |
 | Peer B parse | `serde_json::from_str::<Value>(&data)` | Borrows `data`; produces an owned `Value`. |
 | Relay decision | `hub.broadcast(&room, id, data)` | `data` (the `String`) **moves** into `broadcast`. `add`/`broadcast` take `&self` (borrow) but `message: String` by value. |
 | Inside `broadcast` | `tx.send(message.clone())` per recipient | `message.clone()` duplicates the string bytes so each recipient gets an independent copy; the last recipient still consumes the clone. |
 | Queued | channel stores `String` | The `mpsc` channel owns each queued `String` until received. |
-| Peer B's writer | `rx.recv()` → `Some(data)`; `sender.send(Message::Text(data.into())).await` | `data` moves out of the channel; `.into()` converts `String` → `Message::Text`; sent over the socket. |
+| Peer B's writer | `to_client_rx.recv()` → `Some(message)`; `ws_sender.send(Message::Text(message.into())).await` | `message` moves out of the queue; `.into()` converts `String` → `Message::Text`; sent over the socket. |
 | Browser B receives | — | WebSocket frame delivered. |
 
 Contrast with Go: a Go `chan string` holds a string header (pointer + len); both sender and receiver share the backing bytes. Rust moves the `String` (heap allocation + len/capacity) so only one owner exists at any time; `.clone()` is required explicitly when you want multiple owners.
 
 ---
 
-## 10. Error handling in this file
+## 11. Error handling in this file
 
 | Situation | Code | What happens | Go analog |
 |---|---|---|---|
@@ -654,67 +683,65 @@ would propagate errors with `?` or handle them explicitly.
 
 ---
 
-## 11. Quick syntax reference
+## 12. Quick syntax reference
 
 | Syntax | Where | Meaning | Go analog |
 |---|---|---|---|
 | `let x = v` | everywhere | Bind immutable variable `x` to `v`. | `x := v` but immutable. |
-| `let mut x = v` | lines 53, 64, 78 | Bind mutable variable (the lock guard). | `x := v` (Go vars are mutable). |
+| `let mut x = v` | lines 53, 64, 79 | Bind mutable variable (the lock guard / recipients vec). | `x := v` (Go vars are mutable). |
 | `&T` | `&self`, `&str` | Borrow a reference (read-only, shared). | Pointer / string. |
 | `&mut T` | `rooms.get_mut` | Borrow mutably (exclusive access). | Pointer you can write through. |
 | `move \|args\| body` | line 133 | Closure that takes ownership of captures. | Goroutine capturing by value explicitly. |
-| `match v { ... }` | lines 167, 174, 216 | Exhaustive pattern match on an enum/value. | `switch` with mandatory `default`. |
-| `Some(x) \|\| None` | line 198 | Or-pattern: match either case. | No direct equivalent; two `case`s. |
+| `match v { ... }` | lines 155, 178 | Exhaustive pattern match on an enum/value. | `switch` with mandatory `default`. |
+| `Some(x) \|\| None` | line 194 | Or-pattern: match either case. | No direct equivalent; two `case`s. |
 | `Option<T>` | `get(room)`, `recv()` | Value may be absent: `Some(T)` or `None`. | Pointer that may be `nil`, or `bool, ok` idiom. |
 | `Result<T, E>` | `lock()`, `send()` | Success or error: `Ok(T)` or `Err(E)`. | `(T, error)` return. |
-| `.unwrap()` | lines 53, 64, 78, 303, 307 | Extract value from `Option`/`Result`, panic if `None`/`Err`. | `log.Fatal` on error, or direct use assuming non-nil. |
-| `let _ =` | lines 94, 110 | Discard a `Result` intentionally. | Ignoring an error return. |
-| `#[attr]` | lines 113, 294 | Attribute: metadata / code generation. | No equivalent; closest is `//go:generate` (different purpose). |
-| `.await` | lines 228, 303, 307 | Suspend until async operation completes. | Blocking channel op / I/O (but non-blocking to the runtime). |
-| `impl T` | line 40 | Implement methods for type `T`. | Methods on `*T`. |
-| `Self` | lines 42–45 | Alias for the type in `impl`. | The type itself. |
-| `::<Vec<_>>` | line 87 | Turbofish: explicit type argument for generic function. | No equivalent; Go infers generics at call site since 1.18 but never needs this syntax. |
-| `enum` | `Message::Text(...)`, `Ok`/`Err`, `Some`/`None` | Sum type: one of several variants. | Interface + type switch, but exhaustive at compile time. |
-| `mod` / `use super::*` | line 311 | `mod tests` defines a submodule; `use super::*` imports every item from the parent module, including private ones (`STATIC_DIR`, `static_handler`). | `package tests` in a separate `_test.go` file; unexported names accessible because same package. |
-| `#[cfg(test)]` | line 310 | Compiles the module only under `cargo test`; excluded from normal builds. | `*_test.go` files only build during `go test`. |
-| `#[test]` / `#[tokio::test]` | lines 318, 344 | Marks a test function. Plain `#[test]` runs sync; `#[tokio::test]` spins up a Tokio runtime so async bodies may `.await`. | `func TestXxx(t *testing.T)` — discovered by name prefix. |
-| `assert!` / `assert_eq!` | lines 321, 334 | Macros that panic (caught per-test by the harness) if the condition / equality fails. | `if !cond { t.Fatal(...) }` / `if got != want { t.Errorf(...) }`. |
-| `.expect(msg)` | line 318 | Extracts `Some`/`Ok` and panics with `msg` on `None`/`Err`. | `if f == nil { t.Fatal("...") }`. |
-| `.parse::<T>()` | line 344 | Parses a string into type `T` via the `FromStr` trait; `::<T>` is turbofish explicit type annotation. | `url.Parse(...)`. |
-| `use http_body_util::BodyExt as _` | line 433 | Imports only the trait so its methods (`.collect()`) are in scope, without binding a name; `_` discards the import name. | No equivalent; Go trait-like behavior needs an interface type. |
+| `.unwrap()` | lines 53, 64, 296, 314, 318 | Extract value from `Option`/`Result`, panic if `None`/`Err`. | `log.Fatal` on error, or direct use assuming non-nil. |
+| `let _ =` | lines 98, 109 | Discard a `Result` intentionally. | Ignoring an error return. |
+| `#[attr]` | lines 117, 305 | Attribute: metadata / code generation. | No equivalent; closest is `//go:generate` (different purpose). |
+| `.await` | lines 243, 314, 318 | Suspend until async operation completes. | Blocking channel op / I/O (but non-blocking to the runtime). |
+| `impl T` | line 39 | Implement methods for type `T`. | Methods on `*T`. |
+| `Self` | lines 41–44 | Alias for the type in `impl`. | The type itself. |
+| `enum` | `Message::Text(...)`, `Ok`/`Err`, `Some`/`None`, `Signal`, `Flow` | Sum type: one of several variants. | Interface + type switch, but exhaustive at compile time. |
+| `mod` / `use super::*` | lines 326, 327 | `mod tests` defines a submodule; `use super::*` imports every item from the parent module, including private ones (`STATIC_DIR`, `static_handler`). | `package tests` in a separate `_test.go` file; unexported names accessible because same package. |
+| `#[cfg(test)]` | line 325 | Compiles the module only under `cargo test`; excluded from normal builds. | `*_test.go` files only build during `go test`. |
+| `#[test]` / `#[tokio::test]` | lines 329, 355 | Marks a test function. Plain `#[test]` runs sync; `#[tokio::test]` spins up a Tokio runtime so async bodies may `.await`. | `func TestXxx(t *testing.T)` — discovered by name prefix. |
+| `assert!` / `assert_eq!` | lines 505, 668 | Macros that panic (caught per-test by the harness) if the condition / equality fails. | `if !cond { t.Fatal(...) }` / `if got != want { t.Errorf(...) }`. |
+| `.parse::<T>()` | line 357 | Parses a string into type `T` via the `FromStr` trait; `::<T>` is turbofish explicit type annotation. | `url.Parse(...)`. |
+| `use http_body_util::BodyExt as _` | line 664 | Imports only the trait so its methods (`.collect()`) are in scope, without binding a name; `_` discards the import name. | No equivalent; Go trait-like behavior needs an interface type. |
 
 ---
 ---
 
-## 12. Embedded static assets & tests
+## 13. Embedded static assets & tests
 
-The server embeds `static/` at compile time (`static STATIC_DIR: Dir = include_dir!("static")` around lines 247–249) and serves it through `static_handler` (lines 263–284). After `main`, a `#[cfg(test)]` module (lines 310–477) verifies both the embedding and the handler end to end — all **13 tests pass** under `cargo test`.
+The server embeds `static/` at compile time (`static STATIC_DIR: Dir = include_dir!("static")` around lines 264–266) and serves it through `static_handler` (lines 278–288). After `main`, a `#[cfg(test)]` module (lines 325–672) verifies both the embedding and the handler end to end — all **24 tests pass** under `cargo test`.
 
-### 12a. Code under test
+### 13a. Code under test
 
 | Item | Lines | What it does | Go comparison |
 |---|---|---|---|
-| `static STATIC_DIR: Dir = include_dir!("static")` | 247–249 | Embeds the entire `static/` tree into the binary at compile time. `STATIC_DIR` is a static global you can query with `.get_file(path)`. | `//go:embed static` plus an `embed.FS` you query with `ReadFile`. |
-| `content_type(path)` | 251–261 | Extension → MIME string (`text/html`, `application/javascript`, …), defaulting to `application/octet-stream`. | `mime.TypeByExtension(filepath.Ext(path))`. |
-| `static_handler(uri)` | 263–284 | Async axum request handler: strips the leading `/`, maps `/` → `index.html`, looks up the file in `STATIC_DIR`, and returns a 200 with the right content type or a 404. | `http.FileServer(http.Dir("static"))` plus an `index.html` fallback you'd write yourself. |
+| `static STATIC_DIR: Dir = include_dir!("static")` | 264–266 | Embeds the entire `static/` tree into the binary at compile time. `STATIC_DIR` is a static global you can query with `.get_file(path)`. | `//go:embed static` plus an `embed.FS` you query with `ReadFile`. |
+| `content_type(path)` | 268–278 | Extension → MIME string (`text/html`, `application/javascript`, …), defaulting to `application/octet-stream`. | `mime.TypeByExtension(filepath.Ext(path))`. |
+| `static_handler(uri)` | 280–300 | Async axum request handler: strips the leading `/`, maps `/` → `index.html`, looks up the file in `STATIC_DIR`, and returns a 200 with the right content type or a 404. | `http.FileServer(http.Dir("static"))` plus an `index.html` fallback you'd write yourself. |
 
-`main` wires it in with `.fallback_service(get(static_handler))` (line 296) — unmatched routes (everything except `/ws`) fall through to this handler.
+`main` wires it in with `.fallback_service(get(static_handler))` (line 312) — unmatched routes (everything except `/ws`) fall through to this handler.
 
-### 12b. Test module scaffolding
+### 13b. Test module scaffolding
 
 | Lines | Code | What it means | Go comparison |
 |---|---|---|---|
-| 310 | `#[cfg(test)]` | Attribute gating: compile this module only under `cargo test`. Normal `cargo build` excludes it entirely. | `*_test.go` files only build during `go test`. |
-| 311 | `mod tests { ... }` | Defines a submodule named `tests` inside the binary crate. | A separate test package (`package tests_test`), but here it's inline in the same file. |
-| 312 | `use super::*;` | Imports every item from the parent module — including **private** ones (`STATIC_DIR`, `static_handler`, `content_type`, `Hub`, `ClientId`, `ClientSender`, …). Tests live in the same logical package, so privacy doesn't block them. | Same-package `*_test.go` accessing unexported names. |
-| 318 | `#[test]` | Attribute marking a synchronous test function. | `func TestXxx(t *testing.T)` — Rust tests are found by attribute, not by `Test` name prefix. |
-| 344 | `#[tokio::test]` | Attribute marking an **async** test; the attribute spins up a Tokio runtime so the body may `.await`. | No direct equivalent; async tests need an executor. |
+| 325 | `#[cfg(test)]` | Attribute gating: compile this module only under `cargo test`. Normal `cargo build` excludes it entirely. | `*_test.go` files only build during `go test`. |
+| 326 | `mod tests { ... }` | Defines a submodule named `tests` inside the binary crate. | A separate test package (`package tests_test`), but here it's inline in the same file. |
+| 327 | `use super::*;` | Imports every item from the parent module — including **private** ones (`STATIC_DIR`, `static_handler`, `content_type`, `Hub`, `ClientId`, `ClientSender`, `Signal`, `Flow`, `classify_signal`, `handle_incoming`, …). Tests live in the same logical package, so privacy doesn't block them. | Same-package `*_test.go` accessing unexported names. |
+| 329 | `#[test]` | Attribute marking a synchronous test function. | `func TestXxx(t *testing.T)` — Rust tests are found by attribute, not by `Test` name prefix. |
+| 355 | `#[tokio::test]` | Attribute marking an **async** test; the attribute spins up a Tokio runtime so the body may `.await`. | No direct equivalent; async tests need an executor. |
 
-### 12c. Test walkthrough (in file order)
+### 13c. Test walkthrough (in file order)
 
 | Test | Lines | What it checks | Go equivalent |
 |---|---|---|---|
-| `embedded_static_contains_index_html` | 319–327 | `STATIC_DIR.get_file("index.html")` returns `Some`, the contents are non-empty and contain `<!DOCTYPE html>`. | `f, err := fs.ReadFile("static/index.html"); err == nil && len(f) > 0 && strings.Contains(string(f), "<!DOCTYPE html>")`. |
+| `embedded_static_contains_index_html` | 329–338 | `STATIC_DIR.get_file("index.html")` returns `Some`, the contents are non-empty and contain `<!DOCTYPE html>`. | `f, err := fs.ReadFile("static/index.html"); err == nil && len(f) > 0 && strings.Contains(string(f), "<!DOCTYPE html>")`. |
 | `embedded_static_contains_app_js` | 329–335 | `STATIC_DIR.get_file("app.js")` returns `Some` with non-empty contents. | `fs.ReadFile("static/app.js")` succeeds and is non-empty. |
 | `content_type_matches_extension` | 337–376 | Four `assert_eq!` cases: `.html`, `.js`, `.css`, and unknown extension → `application/octet-stream`. | Table-driven `if got != want { t.Errorf(...) }`. |
 | `static_handler_serves_index_html_for_root` | 341–353 | `GET /` → 200, `Content-Type: text/html; charset=utf-8`, body starts with `<!DOCTYPE html>`. | `httptest.NewRecorder` + handler, check `Code == 200`, `Header().Get("Content-Type")`, body contains `<!DOCTYPE html>`. |
@@ -727,6 +754,17 @@ The server embeds `static/` at compile time (`static STATIC_DIR: Dir = include_d
 | `broadcast_to_room_with_no_clients_is_noop` | 436–446 | Broadcasting to an empty room panics nowhere and delivers to no one. | No-op fan-out. |
 | `remove_last_client_deletes_empty_room` | 448–458 | Removing the only client deletes the room key from the `Rooms` map. | `delete(h.rooms, room)` when empty. |
 | `send_event_sends_type_only_json` | 460–466 | `send_event(&tx, "joined")` delivers `{"type":"joined"}` — no `data` field. | Writing `{"type":"joined"}` to the client's channel. |
+| `classify_signal_relays_offer_answer_and_candidate` | 479–494 | `offer`, `answer`, `candidate` all classify as `Signal::Relay`. | Type switch on `msg.Type`. |
+| `classify_signal_reports_unsupported_type` | 495–501 | `{"type":"hello"}` classifies as `Signal::Unsupported(Some("hello"))`. | Default case in a type switch. |
+| `classify_signal_reports_missing_or_non_string_type` | 503–511 | `{}` and `{"type":123}` classify as `Signal::Unsupported(None)`. | Type assertion failing. |
+| `classify_signal_rejects_invalid_json` | 512–516 | `not json` returns `Err`. | `json.Unmarshal` returning an error. |
+| `handle_incoming_relays_offer_to_peers` | 517–537 | A text `offer` is broadcast to peers; returns `Flow::Continue`. | Handling a WebSocket message and fanning out. |
+| `handle_incoming_relays_answer_and_candidate_to_peers` | 539–572 | `answer` and `candidate` are both broadcast; FIFO order preserved. | Multiple `case` arms in a select. |
+| `handle_incoming_ignores_unsupported_text` | 574–594 | `{"type":"hello"}` is logged but not broadcast; returns `Flow::Continue`. | Logging and continuing. |
+| `handle_incoming_ignores_invalid_json` | 596–616 | Invalid JSON is logged but not broadcast; returns `Flow::Continue`. | Logging and continuing. |
+| `handle_incoming_stops_on_close_frame` | 618–629 | A close frame returns `Flow::Stop`. | `case err == io.EOF` / close handling. |
+| `handle_incoming_stops_on_stream_end` | 631–639 | `None` (stream ended) returns `Flow::Stop`. | Channel closed / context done. |
+| `handle_incoming_ignores_binary_frame` | 641–651 | A binary frame is ignored; returns `Flow::Continue`. | `default:` case ignoring non-text. |
 
 **Details worth noting:**
 
@@ -734,11 +772,11 @@ The server embeds `static/` at compile time (`static STATIC_DIR: Dir = include_d
 - `contents()` gives `&[u8]`; `String::from_utf8_lossy` converts to a lossy UTF-8 string (`string(b)` in Go).
 - `resp.headers()[header::CONTENT_TYPE]` indexes the header map by the `CONTENT_TYPE` constant and compares to the expected string literal — Go's `resp.Header().Get("Content-Type")` does the same thing with less ceremony.
 - The async tests (`static_handler_*`) need `#[tokio::test]` because `static_handler` is `async` and its result must be `.await`ed.
-- `body_to_string` (lines 468–476) reads the axum response body: `use http_body_util::BodyExt as _` imports the `BodyExt` trait so `.collect()` is in scope without binding a name (`_` discards the import name); `into_body().collect().await` drains the stream (`io.ReadAll` in Go); `to_bytes()` gives the bytes; `from_utf8_lossy` converts to string.
+- `body_to_string` (lines 663–671) reads the axum response body: `use http_body_util::BodyExt as _` imports the `BodyExt` trait so `.collect()` is in scope without binding a name (`_` discards the import name); `into_body().collect().await` drains the stream (`io.ReadAll` in Go); `to_bytes()` gives the bytes; `from_utf8_lossy` converts to string.
 - `assert_eq!` uses `Debug` formatting on failure, so you see both values — like `t.Errorf("got %v, want %v", got, want)`.
-- The seven `Hub` tests (lines 378–466) exercise the refactored type aliases (`ClientId`, `ClientSender`, `RoomClients`, `Rooms`) — they were written first (TDD red step) and confirm the aliases behave identically to the old nested generics. Two of them (`broadcast_reaches_all_other_clients_in_room`, `broadcast_to_room_with_no_clients_is_noop`) are characterization tests for the `recipients`/`broadcast` refactor.
+- The eleven new tests (`classify_signal_*` and `handle_incoming_*`) cover the extracted `Signal`, `Flow`, `classify_signal`, and `handle_incoming` helpers. Together with the seven `Hub` tests they were written first (TDD red step) and confirm the refactor preserves behavior. The `handle_incoming` tests are characterization tests for the `select!` loop refactor: they pin down which frames relay, which are ignored, and which stop the connection.
 
-### 12d. Running the tests
+### 13d. Running the tests
 
 From `03-signaling-rust/`:
 
@@ -747,7 +785,7 @@ cargo test
 cargo test --release
 ```
 
-Output: `test result: ok. 13 passed; 0 failed`. The test module compiles to its own test binary under `target/debug/deps/`, run once and then discarded — nothing is left in the repo but source (per the build-artifact rule, `target/` is ignored).
+Output: `test result: ok. 24 passed; 0 failed`. The test module compiles to its own test binary under `target/debug/deps/`, run once and then discarded — nothing is left in the repo but source (per the build-artifact rule, `target/` is ignored).
 
 ---
 
@@ -786,7 +824,7 @@ only the server language changed. The browser can't tell the difference.
 6. Why does `broadcast` clone `message` per recipient?
    <details><summary>Answer</summary>`String` moves on send; cloning gives each recipient an independent copy so ownership isn't consumed by the first `tx.send`.</details>
 7. What replaces Go's `select { case ... }` here?
-   <details><summary>Answer</summary>`tokio::select! { ... }` around `receiver.next()` (from browser) and `rx.recv()` (to browser).</details>
+   <details><summary>Answer</summary>`tokio::select! { ... }` around `ws_receiver.next()` (from browser) and `to_client_rx.recv()` (to browser).</details>
 8. Where would a real app replace `.unwrap()`?
    <details><summary>Answer</summary>At startup (bind, serve) you'd return a `Result` from `main` or match on `Err`; in the hot path (JSON parse, WS send) you already handle errors explicitly instead of unwrapping.</details>
 9. Why can the test module call `STATIC_DIR` and `static_handler` directly without importing them from another crate?

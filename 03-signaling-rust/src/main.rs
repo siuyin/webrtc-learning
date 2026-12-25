@@ -137,100 +137,111 @@ async fn websocket_handler(
 // Individual client connection
 // --------------------------------------------------
 
+/// Classification of a parsed JSON text frame.
+#[derive(Debug, PartialEq, Eq)]
+enum Signal {
+    /// A signal worth relaying to other peers (`offer`, `answer`, `candidate`).
+    Relay,
+    /// A message we log but do not relay. Holds the type string when present.
+    Unsupported(Option<String>),
+}
+
+/// Classify a JSON text frame: `Relay` for `offer`/`answer`/`candidate`,
+/// `Unsupported` for anything else.
+fn classify_signal(json: &str) -> Result<Signal, serde_json::Error> {
+    let value: serde_json::Value = serde_json::from_str(json)?;
+
+    match value["type"].as_str() {
+        Some("offer") | Some("answer") | Some("candidate") => Ok(Signal::Relay),
+        Some(other) => Ok(Signal::Unsupported(Some(other.to_string()))),
+        None => Ok(Signal::Unsupported(None)),
+    }
+}
+
+/// What to do after handling an incoming WebSocket frame.
+#[derive(Debug, PartialEq, Eq)]
+enum Flow {
+    Continue,
+    Stop,
+}
+
+/// Handle one incoming frame from the browser.
+///
+/// Returns `Flow::Stop` when the connection should end (close frame, stream
+/// end, or transport error), otherwise `Flow::Continue`.
+fn handle_incoming(
+    incoming: Option<Result<Message, axum::Error>>,
+    hub: &Hub,
+    room: &str,
+    id: ClientId,
+) -> Flow {
+    match incoming {
+        Some(Ok(Message::Text(text))) => {
+            let data = text.to_string();
+
+            match classify_signal(&data) {
+                Ok(Signal::Relay) => hub.broadcast(room, id, data),
+                Ok(Signal::Unsupported(other)) => {
+                    println!("Client {} sent unsupported message: {:?}", id, other);
+                }
+                Err(error) => {
+                    println!("Invalid JSON from client {}: {}", id, error);
+                }
+            }
+
+            Flow::Continue
+        }
+        Some(Ok(Message::Close(_))) | None => Flow::Stop,
+        Some(Ok(_)) => Flow::Continue, // Ignore binary, ping and pong messages.
+        Some(Err(error)) => {
+            println!("WebSocket error for client {}: {}", id, error);
+            Flow::Stop
+        }
+    }
+}
+
 async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, room: String) {
     let id = hub.next_id();
 
-    // Each client gets an outgoing message queue.
-    let (tx, mut rx): (ClientSender, _) = mpsc::unbounded_channel::<String>();
+    // Queue of messages waiting to be sent to this client's browser.
+    let (to_client_tx, mut to_client_rx): (ClientSender, _) = mpsc::unbounded_channel::<String>();
 
     // Register the client.
-    let count = hub.add(&room, id, tx.clone());
+    let count = hub.add(&room, id, to_client_tx.clone());
 
     println!("Client {} joined room '{}' ({} peers)", id, room, count);
 
     // Notify this client.
-    hub.send_event(&tx, "joined");
+    hub.send_event(&to_client_tx, "joined");
 
     // Notify existing clients.
     if count > 1 {
         hub.broadcast(&room, id, json!({"type": "peer-joined"}).to_string());
 
-        hub.send_event(&tx, "peer-present");
+        hub.send_event(&to_client_tx, "peer-present");
     }
 
     // Split WebSocket into independent reader/writer halves.
-    let (mut sender, mut receiver) = socket.split();
+    let (mut ws_sender, mut ws_receiver) = socket.split();
 
-    // Process incoming and outgoing messages concurrently.
+    // Wait for the next event from either the browser or the outgoing queue.
     loop {
         tokio::select! {
 
-            // Messages arriving from the browser.
-            incoming = receiver.next() => {
-                match incoming {
-
-                    Some(Ok(Message::Text(text))) => {
-                        let data = text.to_string();
-
-                        match serde_json::from_str::<serde_json::Value>(&data) {
-                            Ok(value) => {
-                                match value["type"].as_str() {
-                                    Some("offer")
-                                    | Some("answer")
-                                    | Some("candidate") => {
-                                        hub.broadcast(
-                                            &room,
-                                            id,
-                                            data,
-                                        );
-                                    }
-
-                                    other => {
-                                        println!(
-                                            "Client {} sent unsupported message: {:?}",
-                                            id, other
-                                        );
-                                    }
-                                }
-                            }
-
-                            Err(error) => {
-                                println!(
-                                    "Invalid JSON from client {}: {}",
-                                    id, error
-                                );
-                            }
-                        }
-                    }
-
-                    Some(Ok(Message::Close(_))) | None => {
-                        break;
-                    }
-
-                    Some(Ok(_)) => {
-                        // Ignore binary, ping and pong messages.
-                    }
-
-                    Some(Err(error)) => {
-                        println!(
-                            "WebSocket error for client {}: {}",
-                            id, error
-                        );
-                        break;
-                    }
+            // Browser -> server: a frame arrived from the browser.
+            frame = ws_receiver.next() => {
+                if handle_incoming(frame, &hub, &room, id) == Flow::Stop {
+                    break;
                 }
             }
 
-            // Messages queued for this browser.
-            outgoing = rx.recv() => {
-                match outgoing {
-                    Some(data) => {
-                        if sender.send(Message::Text(data.into())).await.is_err() {
-                            break;
-                        }
-                    }
-
-                    None => break,
+            // Server -> browser: a queued message is ready to send.
+            queued = to_client_rx.recv() => {
+                let Some(message) = queued else {
+                    break;
+                };
+                if ws_sender.send(Message::Text(message.into())).await.is_err() {
+                    break;
                 }
             }
         }
@@ -463,6 +474,190 @@ mod tests {
         hub.send_event(&tx, "joined");
         let msg = rx.try_recv().unwrap();
         assert_eq!(msg, r#"{"type":"joined"}"#);
+    }
+
+    #[test]
+    fn classify_signal_relays_offer_answer_and_candidate() {
+        assert_eq!(
+            classify_signal(r#"{"type":"offer","data":{}}"#).unwrap(),
+            Signal::Relay
+        );
+        assert_eq!(
+            classify_signal(r#"{"type":"answer","data":{}}"#).unwrap(),
+            Signal::Relay
+        );
+        assert_eq!(
+            classify_signal(r#"{"type":"candidate","data":{}}"#).unwrap(),
+            Signal::Relay
+        );
+    }
+
+    #[test]
+    fn classify_signal_reports_unsupported_type() {
+        assert_eq!(
+            classify_signal(r#"{"type":"hello"}"#).unwrap(),
+            Signal::Unsupported(Some("hello".to_string()))
+        );
+    }
+
+    #[test]
+    fn classify_signal_reports_missing_or_non_string_type() {
+        assert_eq!(classify_signal(r#"{}"#).unwrap(), Signal::Unsupported(None));
+        assert_eq!(
+            classify_signal(r#"{"type":123}"#).unwrap(),
+            Signal::Unsupported(None)
+        );
+    }
+
+    #[test]
+    fn classify_signal_rejects_invalid_json() {
+        assert!(classify_signal("not json").is_err());
+    }
+
+    #[test]
+    fn handle_incoming_relays_offer_to_peers() {
+        let hub = Hub::new();
+        let id_a: ClientId = hub.next_id();
+        let id_b: ClientId = hub.next_id();
+        let (tx_a, mut rx_a) = mpsc::unbounded_channel::<String>();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel::<String>();
+        hub.add("room", id_a, tx_a);
+        hub.add("room", id_b, tx_b);
+
+        let flow = handle_incoming(
+            Some(Ok(Message::Text(r#"{"type":"offer"}"#.to_string().into()))),
+            &hub,
+            "room",
+            id_a,
+        );
+
+        assert_eq!(flow, Flow::Continue);
+        assert_eq!(rx_b.try_recv(), Ok(r#"{"type":"offer"}"#.to_string()));
+        assert!(rx_a.try_recv().is_err());
+    }
+
+    #[test]
+    fn handle_incoming_relays_answer_and_candidate_to_peers() {
+        let hub = Hub::new();
+        let id_a: ClientId = hub.next_id();
+        let id_b: ClientId = hub.next_id();
+        let (tx_a, mut rx_a) = mpsc::unbounded_channel::<String>();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel::<String>();
+        hub.add("room", id_a, tx_a);
+        hub.add("room", id_b, tx_b);
+
+        assert_eq!(
+            handle_incoming(
+                Some(Ok(Message::Text(r#"{"type":"answer"}"#.to_string().into()))),
+                &hub,
+                "room",
+                id_a,
+            ),
+            Flow::Continue
+        );
+        assert_eq!(
+            handle_incoming(
+                Some(Ok(Message::Text(
+                    r#"{"type":"candidate"}"#.to_string().into()
+                ))),
+                &hub,
+                "room",
+                id_a,
+            ),
+            Flow::Continue
+        );
+        assert_eq!(rx_b.try_recv(), Ok(r#"{"type":"answer"}"#.to_string()));
+        assert_eq!(rx_b.try_recv(), Ok(r#"{"type":"candidate"}"#.to_string()));
+        assert!(rx_a.try_recv().is_err());
+    }
+
+    #[test]
+    fn handle_incoming_ignores_unsupported_text() {
+        let hub = Hub::new();
+        let id_a: ClientId = hub.next_id();
+        let id_b: ClientId = hub.next_id();
+        let (tx_a, _rx_a) = mpsc::unbounded_channel::<String>();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel::<String>();
+        hub.add("room", id_a, tx_a);
+        hub.add("room", id_b, tx_b);
+
+        assert_eq!(
+            handle_incoming(
+                Some(Ok(Message::Text(r#"{"type":"hello"}"#.to_string().into()))),
+                &hub,
+                "room",
+                id_a,
+            ),
+            Flow::Continue
+        );
+        assert!(rx_b.try_recv().is_err());
+    }
+
+    #[test]
+    fn handle_incoming_ignores_invalid_json() {
+        let hub = Hub::new();
+        let id_a: ClientId = hub.next_id();
+        let id_b: ClientId = hub.next_id();
+        let (tx_a, _rx_a) = mpsc::unbounded_channel::<String>();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel::<String>();
+        hub.add("room", id_a, tx_a);
+        hub.add("room", id_b, tx_b);
+
+        assert_eq!(
+            handle_incoming(
+                Some(Ok(Message::Text("not json".to_string().into()))),
+                &hub,
+                "room",
+                id_a,
+            ),
+            Flow::Continue
+        );
+        assert!(rx_b.try_recv().is_err());
+    }
+
+    #[test]
+    fn handle_incoming_stops_on_close_frame() {
+        let hub = Hub::new();
+        let id_a: ClientId = hub.next_id();
+        let (tx_a, _rx_a) = mpsc::unbounded_channel::<String>();
+        hub.add("room", id_a, tx_a);
+
+        assert_eq!(
+            handle_incoming(Some(Ok(Message::Close(None))), &hub, "room", id_a,),
+            Flow::Stop
+        );
+    }
+
+    #[test]
+    fn handle_incoming_stops_on_stream_end() {
+        let hub = Hub::new();
+        let id_a: ClientId = hub.next_id();
+        let (tx_a, _rx_a) = mpsc::unbounded_channel::<String>();
+        hub.add("room", id_a, tx_a);
+
+        assert_eq!(handle_incoming(None, &hub, "room", id_a), Flow::Stop);
+    }
+
+    #[test]
+    fn handle_incoming_ignores_binary_frame() {
+        let hub = Hub::new();
+        let id_a: ClientId = hub.next_id();
+        let id_b: ClientId = hub.next_id();
+        let (tx_a, _rx_a) = mpsc::unbounded_channel::<String>();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel::<String>();
+        hub.add("room", id_a, tx_a);
+        hub.add("room", id_b, tx_b);
+
+        assert_eq!(
+            handle_incoming(
+                Some(Ok(Message::Binary(vec![1, 2, 3].into()))),
+                &hub,
+                "room",
+                id_a,
+            ),
+            Flow::Continue
+        );
+        assert!(rx_b.try_recv().is_err());
     }
 
     async fn body_to_string(resp: Response) -> String {
