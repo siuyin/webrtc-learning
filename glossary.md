@@ -37,6 +37,13 @@ NATS server (one loopback NATS per Go process) publishing to a per-room
 subject; the browser protocol is unchanged. *See:
 [02-signaling-go](./02-signaling-go).*
 
+`03-signaling-rust` implements the same signaling server in Rust (axum):
+`/ws?room=…` relays `offer` / `answer` / `candidate` to other peers in the
+same room, validates the room name (1–64 bytes, else HTTP 400), serves the
+same static UI at `http://localhost:8080/`, and uses an in-memory hub
+(`Arc<Hub>` with `rooms: Mutex<Rooms>`) instead of NATS. *See:
+[03-signaling-rust](./03-signaling-rust).*
+
 ### NATS
 A lightweight publish/subscribe messaging system. In `02-signaling-go` the
 NATS server is embedded in the Go binary (`github.com/nats-io/nats-server/v2`)
@@ -46,6 +53,10 @@ and used as the internal signaling bus: each room maps to a NATS subject
 receive them. Embedding keeps the project a single self-contained binary with
 no external NATS process; connecting several nodes to a shared NATS server is
 the natural path to multi-node signaling. *See: [02-signaling-go](./02-signaling-go).*
+
+`03-signaling-rust` does not use NATS: it keeps an in-memory hub
+(`Arc<Hub>` with `rooms: Mutex<Rooms>`) that forwards messages directly to
+the other clients in the room. *See: [03-signaling-rust](./03-signaling-rust).*
 
 ### Secure context
 A browser execution environment required for WebRTC APIs: `https://` origins
@@ -64,9 +75,11 @@ sections.
 
 `01-browser-hello` performs this manually via copy-paste between tabs.
 `02-signaling-go` automates the same exchange over WebSocket through the Go
-signaling server, including trickle ICE candidates sent as they arrive. *See:
-[01-browser-hello](./01-browser-hello),
-[02-signaling-go](./02-signaling-go).*
+signaling server, including trickle ICE candidates sent as they arrive.
+`03-signaling-rust` automates it the same way with its Rust (axum) server.
+*See: [01-browser-hello](./01-browser-hello),
+[02-signaling-go](./02-signaling-go),
+[03-signaling-rust](./03-signaling-rust).*
 
 ---
 
@@ -99,14 +112,16 @@ Applies a locally generated description (offer or answer) to the
 `PeerConnection` and kicks off ICE gathering for that description. Called on
 both sides during negotiation; *see:
 [01-browser-hello](./01-browser-hello),
-[02-signaling-go](./02-signaling-go).*
+[02-signaling-go](./02-signaling-go),
+[03-signaling-rust](./03-signaling-rust).*
 
 ### `setRemoteDescription()`
 Applies a description received from the remote peer (offer or answer) to the
 `PeerConnection`. This tells the local side what the remote side can do and
 prepares ICE connectivity checks; *see:
 [01-browser-hello](./01-browser-hello),
-[02-signaling-go](./02-signaling-go).*
+[02-signaling-go](./02-signaling-go),
+[03-signaling-rust](./03-signaling-rust).*
 
 ### m-line (media section)
 A line in SDP beginning with `m=` that describes a single media stream — its
@@ -118,10 +133,14 @@ A full-duplex TCP connection from a browser to a server, commonly used as the
 signaling channel so the server can push offers/answers/candidates to peers
 without polling.
 
-`02-signaling-go` opens `ws://<host>/ws?room=<room>` in `static/app.js`,
-sends `{ type, data }` JSON messages, and handles `onopen/onmessage/onclose/onerror`.
-The Go side routes on `/ws`, validates the room parameter, and broadcasts to
-peers in the same room. *See: [02-signaling-go](./02-signaling-go).*
+Both `02-signaling-go` and `03-signaling-rust` open `ws://<host>/ws?room=<room>`
+in `static/app.js`, send `{ type, data }` JSON messages, and handle
+`onopen/onmessage/onclose/onerror`. The server side routes on `/ws`,
+validates the room parameter, and broadcasts to peers in the same room; in
+`03-signaling-rust` a room name must be 1–64 bytes or the server returns
+HTTP 400 before upgrading the WebSocket. *See:
+[02-signaling-go](./02-signaling-go),
+[03-signaling-rust](./03-signaling-rust).*
 
 ### Trickle ICE vs. non-trickle ICE
 - **Non-trickle:** Wait until all ICE candidates are gathered, then send the
@@ -134,39 +153,67 @@ peers in the same room. *See: [02-signaling-go](./02-signaling-go).*
   signaling messages. `02-signaling-go` does this: `pc.onicecandidate` sends
   `{ type: "candidate", data: event.candidate.toJSON() }` over the WebSocket
   immediately, and candidates arriving before the remote description are
-  queued in `pendingCandidates`. *See: [02-signaling-go](./02-signaling-go).*
+  queued in `pendingCandidates`. `03-signaling-rust` uses the same shared
+  client (`static/app.js`) and does the same. *See:
+  [02-signaling-go](./02-signaling-go),
+  [03-signaling-rust](./03-signaling-rust).*
 
 ### `addIceCandidate()`
 Applies a remote ICE candidate (carrying an `a=candidate:` line) to the
 `PeerConnection`. If `remoteDescription` is not yet set, the candidate must be
-buffered until it is. *See: [02-signaling-go](./02-signaling-go).*
+buffered until it is. *See:
+[02-signaling-go](./02-signaling-go),
+[03-signaling-rust](./03-signaling-rust).*
 
 ### `RTCIceCandidate` / `candidate.toJSON()`
 The type of an ICE candidate object produced by `pc.onicecandidate`.
 `candidate.toJSON()` serializes it (`candidate`, `sdpMid`, `sdpMLineIndex`,
 `usernameFragment`) into a form safe to send over signaling; the receiver
 passes the parsed object to `addIceCandidate()`. *See:
-[02-signaling-go](./02-signaling-go).*
+[02-signaling-go](./02-signaling-go),
+[03-signaling-rust](./03-signaling-rust).*
 
 ### Signaling room
-A server-side grouping key (in `02-signaling-go`, the `?room=<room>` query
-parameter). The hub broadcasts `offer`, `answer`, and `candidate` messages only
-to other clients in the same room, so multiple independent WebRTC pairs can
-share one signaling server. Room names are base64url encoded before being used
-as NATS subjects so characters such as `.`, `*`, and `>` cannot become subject
-tokens or wildcards. *See: [02-signaling-go](./02-signaling-go).*
+A server-side grouping key (the `?room=<room>` query parameter in both
+`02-signaling-go` and `03-signaling-rust`). The hub broadcasts `offer`,
+`answer`, and `candidate` messages only to other clients in the same room, so
+multiple independent WebRTC pairs can share one signaling server.
+
+In `02-signaling-go` room names are base64url encoded before being used as
+NATS subjects so characters such as `.`, `*`, and `>` cannot become subject
+tokens or wildcards. In `03-signaling-rust` the room string is used directly
+as a key in the in-memory `Hub`'s `Rooms` map. *See:
+[02-signaling-go](./02-signaling-go),
+[03-signaling-rust](./03-signaling-rust).*
+
+### Signaling hub (in-memory)
+
+In `03-signaling-rust` the shared signaling state lives in `Arc<Hub>`
+(`src/hub.rs`). `Hub` holds `rooms: Mutex<Rooms>` (`HashMap<String,
+RoomClients>`) mapping each room to `ClientId → Sender`
+(`mpsc::UnboundedSender<String>`), plus an atomic `next_client_id` counter.
+`recipients` snapshots the cloned sender handles of every room member except
+the sender while holding the lock, and `broadcast` sends outside the lock so
+no mutex is held during WebSocket writes. This replaces `02-signaling-go`'s
+embedded NATS bus; there is no external NATS process. *See:
+[03-signaling-rust](./03-signaling-rust).*
 
 ### Candidate queueing (`pendingCandidates`)
 Pattern for handling ICE candidates that arrive before `setRemoteDescription()`
 has been called: store them in a queue, then drain with `addIceCandidate()`
-once negotiation begins (`processPendingCandidates()` in `02-signaling-go`).
-*See: [02-signaling-go](./02-signaling-go).*
+once negotiation begins (`processPendingCandidates()` in `static/app.js`,
+shared by both `02-signaling-go` and `03-signaling-rust`). *See:
+[02-signaling-go](./02-signaling-go),
+[03-signaling-rust](./03-signaling-rust).*
 
 ### Signaling server events
-Application-level messages sent by the Go signaling server to coordinate peers
-— `joined`, `peer-joined`, `peer-present`, and `peer-left` — distinct from the
-`offer` / `answer` / `candidate` messages they relay between clients. *See:
-[02-signaling-go](./02-signaling-go).*
+Application-level messages sent by the signaling server to coordinate peers
+(`joined`, `peer-joined`, `peer-present`, and `peer-left`) — distinct from the
+`offer` / `answer` / `candidate` messages they relay between clients. The Go
+server sends them in `02-signaling-go`; the Rust (axum) server sends them in
+`03-signaling-rust`. *See:
+[02-signaling-go](./02-signaling-go),
+[03-signaling-rust](./03-signaling-rust).*
 
 ---
 
@@ -205,8 +252,11 @@ foundation. Collected during ICE gathering.
 `02-signaling-go` serializes each gathered candidate with
 `event.candidate.toJSON()`, sends it as `{ type: "candidate", data: … }` over
 the WebSocket, and calls `addIceCandidate(msg.data)` on receipt — directly
-or via `pendingCandidates` if the remote description is not set yet. *See:
-[02-signaling-go](./02-signaling-go).*
+or via `pendingCandidates` if the remote description is not set yet.
+`03-signaling-rust` uses the same shared client (`static/app.js`) and does
+the same. *See:
+[02-signaling-go](./02-signaling-go),
+[03-signaling-rust](./03-signaling-rust).*
 
 ### `icecandidate` event
 Fired on `RTCPeerConnection` each time a new ICE candidate is gathered;
@@ -214,9 +264,11 @@ Fired on `RTCPeerConnection` each time a new ICE candidate is gathered;
 `iceGatheringState === "complete"` signals the local description is final.
 In `01-browser-hello` each event updates the textarea and hint so you can
 watch candidates arrive in real time; in `02-signaling-go` each event relays
-the candidate over WebSocket immediately. *See:
+the candidate over WebSocket immediately; `03-signaling-rust` uses the same
+shared client (`static/app.js`) and relays immediately as well. *See:
 [01-browser-hello](./01-browser-hello),
-[02-signaling-go](./02-signaling-go).*
+[02-signaling-go](./02-signaling-go),
+[03-signaling-rust](./03-signaling-rust).*
 
 ### Candidate types
 - **host** — local LAN address (e.g. `192.168.1.42`).
@@ -249,10 +301,11 @@ inject or hijack checks.
 A bidirectional, arbitrary-data channel over WebRTC (built on SCTP over DTLS).
 Reliable or unreliable, ordered or unordered. Created with
 `pc.createDataChannel("label")`; the remote peer receives it via
-`pc.ondatachannel`. Both `01-browser-hello` and `02-signaling-go` create a
-`chat` DataChannel for exchanging text messages. *See:
-[01-browser-hello](./01-browser-hello),
-[02-signaling-go](./02-signaling-go).*
+`pc.ondatachannel`. `01-browser-hello`, `02-signaling-go`, and
+`03-signaling-rust` create a `chat` DataChannel for exchanging text messages.
+*See: [01-browser-hello](./01-browser-hello),
+[02-signaling-go](./02-signaling-go),
+[03-signaling-rust](./03-signaling-rust).*
 
 ### MediaStream and MediaStreamTrack
 A `MediaStream` is a group of `MediaStreamTrack`s (audio or video). Tracks are
@@ -297,9 +350,11 @@ Tracks ICE candidate gathering: `new`, `gathering`, `complete`. In
 `01-browser-hello` the `onicegatheringstatechange` handler logs these and
 `watchIceGathering()` waits for `complete`; `02-signaling-go` does not wait
 for `complete` before sending the SDP — candidates are trickled immediately
-instead. *See:
+instead; `03-signaling-rust` uses the same shared client (`static/app.js`)
+and trickles the same way. *See:
 [01-browser-hello](./01-browser-hello),
-[02-signaling-go](./02-signaling-go).*
+[02-signaling-go](./02-signaling-go),
+[03-signaling-rust](./03-signaling-rust).*
 
 ### `iceConnectionState`
 Tracks the ICE connectivity check progress: `new`, `checking`, `connected`,
@@ -310,10 +365,12 @@ candidate pair was found; `completed` means all checks finished.
 Aggregate `PeerConnection` state combining signaling and ICE: `new`,
 `connecting`, `connected`, `disconnected`, `failed`, `closed`. The
 `onconnectionstatechange` handler in `01-browser-hello` logs transitions;
-`02-signaling-go` updates the `rtcStatus` span and logs transitions as well.
-*See:
+`02-signaling-go` updates the `rtcStatus` span and logs transitions as well;
+`03-signaling-rust` uses the same shared client (`static/app.js`) and does
+the same. *See:
 [01-browser-hello](./01-browser-hello),
-[02-signaling-go](./02-signaling-go).*
+[02-signaling-go](./02-signaling-go),
+[03-signaling-rust](./03-signaling-rust).*
 
 ---
 

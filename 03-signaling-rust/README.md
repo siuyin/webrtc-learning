@@ -24,6 +24,7 @@ serde
 include_dir v0.7 (embedded static assets)
 serde_json
 futures-util v0.3
+http, http-body-util, tower (dev-dependencies, used by router tests)
 
 ### Release build
 
@@ -55,6 +56,8 @@ For the static target:
 ```sh
 RUSTFLAGS="-C target-feature=+crt-static" cargo test --release --target x86_64-unknown-linux-gnu
 ```
+
+`cargo test` runs **32** unit tests across the four modules: `assets.rs` (6), `hub.rs` (8), `signal.rs` (11), `web.rs` (7). None require a bound port — router tests drive `app` directly with synthetic requests.
 
 The Rust server:
 
@@ -112,8 +115,7 @@ sequenceDiagram
     S->>A: joined
     B->>S: ws connect, room=demo
     S->>B: peer-present
-    S->>N: broadcast peer-joined to A
-    N->>A: peer-joined (relay)
+    S->>A: peer-joined (relay)
     A->>S: offer (Create Offer)
     S->>B: offer (relay)
     B->>B: setRemoteDescription(offer)
@@ -141,7 +143,7 @@ sequenceDiagram
 Unlike `01-browser-hello`, where you copy-paste SDP blobs between tabs by hand, this chapter automates signaling through the Rust server:
 
 - **Room-scoped relay.** Clients connect to `/ws?room=<room>` (room must be 1–64 bytes). The hub forwards `offer`, `answer`, and `candidate` messages only to other clients in the same room. Unknown message types are ignored.
-- **In-memory hub.** A `Mutex<Rooms>` maps each room to its connected clients, each with a unique `ClientId` (`u64`) and an outgoing `ClientSender` (`mpsc::unbounded_channel`). `broadcast` clones sender handles under the lock and sends outside the lock, skipping the originating client. See the type aliases `ClientId`, `ClientSender`, `RoomClients`, and `Rooms` in `src/main.rs` (lines 29–32).
+- **In-memory hub.** `src/hub.rs` holds `Hub` with `rooms: Mutex<Rooms>` and `next_client_id: AtomicU64`. Type aliases `ClientId` (`u64`), `Sender` (`mpsc::UnboundedSender<String>`), `RoomClients`, and `Rooms` live in `src/hub.rs` (lines 11–14). `recipients` snapshots cloned sender handles under the lock and `broadcast` sends outside the lock, skipping the originating client.
 - **Raw forwarding.** The server forwards the client's JSON text unchanged, so the browser receives exactly `{"type":"offer","data":{...}}` — no intermediate envelope, so there is no double-wrapping risk.
 - **Lifecycle events.** The server sends `joined`, `peer-joined`, `peer-present`, and `peer-left` as `{"type": "..."}` messages with no `data` field; the client reads `msg.type` only for these.
 - **WebSocket handling.** `sendSignal()` serializes `{ type, data }` JSON; close/error frames break the read/write loop; binary, ping, and pong frames are ignored.
@@ -159,7 +161,7 @@ Unlike `01-browser-hello`, where you copy-paste SDP blobs between tabs by hand, 
 | `src/assets.rs` | Embedded static assets (`include_dir!("static")`), `content_type()`, `static_handler()` serving `index.html` fallback and 404s. |
 | `src/main.rs` | Entry point: build `Hub`, build `app`, bind `0.0.0.0:8080`, serve. (~15 lines; no protocol logic). |
 
-Every client gets its own writer task: outgoing messages are pushed into an `mpsc::unbounded_channel` by `broadcast`/`send_event`, and a single task drains it onto the split WebSocket sender half, so no locking is needed around WS writes.
+Each client connection runs one `tokio::select!` task (`web.rs:handle_socket`) over the split WebSocket receiver and its per-client `mpsc::unbounded_channel`. Outgoing messages are queued by `broadcast`/`send_event` and drained onto the split WebSocket sender half by that same task, so no lock is held around WebSocket writes.
 
 ## Code flow in static/app.js
 
