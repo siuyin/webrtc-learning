@@ -109,22 +109,30 @@ Both tabs load `static/app.js`; the Go side is a pure signaling relay with no We
 
 | Component | File | Lines | Purpose |
 |---|---|---|---|
-| `Message` struct | main.go | 14–17 | JSON wire format: `{ type: string; data: json.RawMessage }`. |
-| `Signal` | main.go | 19–23 | Internal signal routed within a room over a Go channel: `{ sender, type, data }`. |
-| `Client` | main.go | 25–33 | Holds a WebSocket connection, its room, a unique `id`, and `writeMu`. |
-| `room` | main.go | 35–43 | Per-room state: client set, signal channel, and quit channel. |
-| `Hub` | main.go | 45–52 | Rooms map; one `room` (channel + worker goroutine) per room. |
-| `NewHub` | main.go | 54–56 | Constructor: empty rooms map. |
-| `Hub.Add` | main.go | 65–81 | Puts client into its room; starts the room's signal worker on first use; returns local room size. |
-| `Hub.Remove` | main.go | 84–102 | Deletes client from room; stops and deletes the room's worker when empty. |
-| `Hub.publish` | main.go | 105–119 | Sends a `Signal` to the room's channel for fan-out; non-blocking, drops if room is closing. |
-| `room.forward` | main.go | 122–145 | Snapshots recipients (excluding sender) under the room lock, then writes to each client outside the lock. |
-| `forwardSignal` | main.go | 148–153 | Builds the browser-facing `{type, data}` message from an internal `Signal`. |
-| `Client.Write` | main.go | 156–162 | Mutex-serialized `websocket.Write` of text frames. |
-| `Client.SendEvent` | main.go | 165–175 | Marshals and sends a server-generated event (`joined`, `peer-present`). |
-| `Hub.HandleWebSocket` | main.go | 178–254 | Validates room, accepts connection, sets read limit, adds client, sends `joined`/`peer-joined`/`peer-present`, then reads messages: publishes `offer`/`answer`/`candidate` via channels, ignores others; deferred cleanup sends `peer-left`. |
-| `run` | main.go | 257–276 | Builds the hub, embedded static FS, registers `/ws` and `/`, serves `:8080`. |
-| `main` | main.go | 279–283 | Calls `run()` and fatals on error. |
+| `MessageType` / event consts | main.go | 28–35 | Readable names for the protocol message types and lifecycle events. |
+| `Message` struct | main.go | 42–45 | JSON wire format: `{ type: string; data: json.RawMessage }`. |
+| `ClientID`, `Room` | main.go | 48–51 | Readable names for connection ids and room names. |
+| `Signal` | main.go | 55–59 | Internal signal routed within a room over a Go channel: `{ sender, type, data }`. |
+| `RoomClients`, `Rooms` | main.go | 62–65 | Readable types for the per-room client set and the rooms map. |
+| `Client` | main.go | 68–77 | Holds a WebSocket connection, its room, a unique `id`, and `writeMu`. |
+| `room` | main.go | 78–86 | Per-room state: client set, signal channel, and quit channel. |
+| `Hub` | main.go | 87–91 | Rooms map; one `room` (channel + worker goroutine) per room. |
+| `NewHub` | main.go | 93–95 | Constructor: empty rooms map. |
+| `newRoom` | main.go | 97–105 | Constructs a room with its signal channel and quit channel. |
+| `room.run` | main.go | 107–115 | Consumes signals from the room's channel until `quit` is closed. |
+| `room.forward` | main.go | 120–141 | Snapshots recipients (excluding sender) under the room lock, then writes outside the lock. |
+| `room.recipientsExcluding` | main.go | 143–153 | Returns a snapshot of room clients excluding the sender (caller holds `mu`). |
+| `Hub.Add` | main.go | 155–173 | Puts client into its room; starts the room's signal worker on first use; returns local room size. |
+| `Hub.Remove` | main.go | 175–197 | Deletes client from room; stops and deletes the room's worker when empty. |
+| `Hub.publish` | main.go | 199–215 | Sends a `Signal` to the room's channel for fan-out; non-blocking, drops if room is closing. |
+| `forwardSignal` | main.go | 217–224 | Builds the browser-facing `{type, data}` message from an internal `Signal`. |
+| `Client.Write` | main.go | 225–231 | Mutex-serialized `websocket.Write` of text frames. |
+| `Client.SendEvent` | main.go | 233–244 | Marshals and sends a server-generated event (`joined`, `peer-present`). |
+| `Hub.HandleWebSocket` | main.go | 246–299 | Validates room, accepts connection, sets read limit, adds client, sends `joined`/`peer-joined`/`peer-present`, then runs the read loop; deferred cleanup sends `peer-left`. |
+| `Hub.readLoop` | main.go | 300–323 | Reads messages until the connection closes, publishing `offer`/`answer`/`candidate` and ignoring other types. |
+| `run` | main.go | 324–342 | Builds the hub, embedded static FS, registers `/ws` and `/`, serves `:8080`. |
+| `main` | main.go | 344–348 | Calls `run()` and fatals on error. |
+| `newConnectionID` | main.go | 351–359 | Returns a unique per-connection identifier. |
 | `staticFS` / `StaticSub` | embed.go | 8–17 | `//go:embed static` and `fs.Sub(staticFS, "static")` for serving embedded assets. |
 
 Every hub method holds its mutex only while inspecting/mutating shared maps; WebSocket writes happen outside the lock to avoid holding `mu` across network I/O. Channel sends are non-blocking from the caller's perspective.

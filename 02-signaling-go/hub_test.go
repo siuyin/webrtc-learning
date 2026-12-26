@@ -63,7 +63,7 @@ func assertNoMessage(t *testing.T, conn *websocket.Conn) {
 }
 
 func marshalMsg(msgType string, data []byte) []byte {
-	msg := Message{Type: msgType, Data: data}
+	msg := Message{Type: MessageType(msgType), Data: data}
 	buf, err := json.Marshal(msg)
 	if err != nil {
 		panic(err)
@@ -85,7 +85,7 @@ func consumeLifecycle(t *testing.T, conn *websocket.Conn, expect ...string) {
 	t.Helper()
 	for _, want := range expect {
 		msg := readMessage(t, conn)
-		if msg.Type != want {
+		if string(msg.Type) != want {
 			t.Fatalf("lifecycle type = %q, want %q", msg.Type, want)
 		}
 	}
