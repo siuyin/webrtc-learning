@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+
+    <title>WebRTC - Go Signaling</title>
+
+    <style>
+body {
+  font-family: sans-serif;
+  max-width: 800px;
+  margin: 40px auto;
+  padding: 0 20px;
+}
+
+        input {
+          padding: 8px;
+          margin: 4px;
+        }
+
+        button {
+          padding: 8px 14px;
+          margin: 4px;
+          cursor: pointer;
+        }
+
+        #log {
+          background: #eee;
+          padding: 12px;
+          min-height: 150px;
+          white-space: pre-wrap;
+          overflow-wrap: anywhere;
+        }
+
+        .status {
+          font-weight: bold;
+        }
+    </style>
+  </head>
+
+  <body>
+
+    <h1>WebRTC - Go Signaling</h1>
+
+    <p>
+    Server:
+    <span id="serverStatus" class="status">Disconnected</span>
+    </p>
+
+    <p>
+    WebRTC:
+    <span id="rtcStatus" class="status">Disconnected</span>
+    </p>
+
+    <p>
+    Room:
+    <input id="room" value="demo">
+    </p>
+
+    <button id="connect">Connect to Server</button>
+    <button id="createOffer" disabled>Create Offer</button>
+
+    <hr>
+
+    <h2>Messaging</h2>
+
+    <input id="message" placeholder="Enter message">
+    <button id="sendMessage">Send</button>
+
+    <h2>Activity Log</h2>
+
+    <pre id="log"></pre>
+
+    <script src="app.js"></script>
+
+  </body>
+</html>
+

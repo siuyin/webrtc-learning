@@ -5,18 +5,14 @@ import (
 	"net/http"
 
 	"webrtc-learning/02-signaling-go/hub"
+	"webrtc-learning/02-signaling-go/public"
 	"webrtc-learning/02-signaling-go/web"
 )
 
 func main() {
 	h := hub.New()
 
-	staticContent, err := StaticContent()
-	if err != nil {
-		log.Fatalf("static assets: %v", err)
-	}
-
-	mux := web.NewMux(h, staticContent)
+	mux := web.NewMux(h, public.Content)
 
 	log.Println("WebRTC signaling server listening on :8080")
 	if err := http.ListenAndServe(":8080", mux); err != nil {
