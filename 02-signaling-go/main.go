@@ -2,19 +2,29 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"sync"
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/nats-io/nats.go"
 )
 
 type Message struct {
 	Type string          `json:"type"`
 	Data json.RawMessage `json:"data,omitempty"`
+}
+
+// Signal is an internal signal routed within a room over a Go channel,
+// replacing the former NATS envelope.
+type Signal struct {
+	Sender string
+	Type   string
+	Data   []byte
 }
 
 type Client struct {
@@ -24,130 +34,59 @@ type Client struct {
 	writeMu sync.Mutex
 }
 
+// room holds the clients of a single signaling room and its in-process
+// signal channel. A dedicated worker goroutine (room.run) consumes signals
+// and forwards them to every local client except the sender.
+type room struct {
+	mu      sync.Mutex
+	clients map[*Client]struct{}
+	signals chan Signal
+	quit    chan struct{}
+}
+
 type Hub struct {
 	mu    sync.Mutex
-	rooms map[string]map[*Client]bool
-	nc    *nats.Conn
-	subs  map[string]*nats.Subscription // room -> subscription (one per node per room)
+	rooms map[string]*room
 }
 
-func NewHub(nc *nats.Conn) *Hub {
-	return &Hub{
-		rooms: make(map[string]map[*Client]bool),
-		nc:    nc,
-		subs:  make(map[string]*nats.Subscription),
+func NewHub() *Hub {
+	return &Hub{rooms: make(map[string]*room)}
+}
+
+func newRoom() *room {
+	return &room{
+		clients: make(map[*Client]struct{}),
+		signals: make(chan Signal, 256),
+		quit:    make(chan struct{}),
 	}
 }
 
-// Add registers a client in its room and ensures a NATS subscription exists
-// for that room (one per Go node). Returns the number of local clients in the
-// room after the add.
-func (h *Hub) Add(c *Client) int {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	if h.rooms[c.room] == nil {
-		h.rooms[c.room] = make(map[*Client]bool)
-	}
-	h.rooms[c.room][c] = true
-	count := len(h.rooms[c.room])
-
-	if h.subs[c.room] == nil && h.nc != nil {
-		sub, err := h.nc.Subscribe(roomSubject(c.room), h.handleNATSMessage)
-		if err != nil {
-			log.Printf("NATS subscribe error for room %q: %v", c.room, err)
-		} else {
-			h.subs[c.room] = sub
-		}
-	}
-
-	return count
-}
-
-// Remove unregisters a client from its room and tears down the room's NATS
-// subscription when no local clients remain.
-func (h *Hub) Remove(c *Client) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	clients := h.rooms[c.room]
-	if clients == nil {
-		return
-	}
-
-	delete(clients, c)
-
-	if len(clients) == 0 {
-		delete(h.rooms, c.room)
-		if sub := h.subs[c.room]; sub != nil {
-			sub.Unsubscribe()
-			delete(h.subs, c.room)
+// run consumes signals from the room's channel and forwards them to all
+// local clients except the sender. It exits when quit is closed.
+func (r *room) run() {
+	for {
+		select {
+		case sig := <-r.signals:
+			r.forward(sig)
+		case <-r.quit:
+			return
 		}
 	}
 }
 
-// publish sends a signal to the NATS subject for a room. senderID is the id
-// of the originating client, or empty for server-generated signals.
-func (h *Hub) publish(room, msgType string, data []byte, senderID string) {
-	if h.nc == nil {
-		return
-	}
-
-	env := Envelope{
-		Sender: senderID,
-		Type:   msgType,
-		Data:   data,
-	}
-
-	buf, err := json.Marshal(env)
-	if err != nil {
-		log.Printf("marshal NATS envelope: %v", err)
-		return
-	}
-
-	if err := h.nc.Publish(roomSubject(room), buf); err != nil {
-		log.Printf("NATS publish error: %v", err)
-	}
-}
-
-// forwardPayload builds the browser-facing WebSocket message from a NATS
-// envelope. The envelope already carries `type` at the top level, so we
-// forward only `Data` as the message data — passing the whole client message
-// here would double-wrap the signal and break setRemoteDescription.
-func forwardPayload(env Envelope) ([]byte, error) {
-	return json.Marshal(Message{
-		Type: env.Type,
-		Data: env.Data,
-	})
-}
-
-// handleNATSMessage is the NATS subscription callback. It forwards the
-// browser-facing payload to every local client in the room except the
-// originating client (identified by Envelope.Sender).
-func (h *Hub) handleNATSMessage(m *nats.Msg) {
-	var env Envelope
-	if err := json.Unmarshal(m.Data, &env); err != nil {
-		log.Printf("Invalid NATS envelope: %v", err)
-		return
-	}
-
-	room, ok := roomFromSubject(m.Subject)
-	if !ok {
-		log.Printf("Unknown NATS subject: %s", m.Subject)
-		return
-	}
-
-	h.mu.Lock()
-	clients := h.rooms[room]
+// forward snapshots the room's recipients (excluding the sender) under the
+// room lock, then writes to each client outside the lock.
+func (r *room) forward(sig Signal) {
+	r.mu.Lock()
 	var recipients []*Client
-	for c := range clients {
-		if c.id != env.Sender {
+	for c := range r.clients {
+		if c.id != sig.Sender {
 			recipients = append(recipients, c)
 		}
 	}
-	h.mu.Unlock()
+	r.mu.Unlock()
 
-	payload, err := forwardPayload(env)
+	payload, err := forwardSignal(sig)
 	if err != nil {
 		log.Printf("marshal forward message: %v", err)
 		return
@@ -158,9 +97,80 @@ func (h *Hub) handleNATSMessage(m *nats.Msg) {
 		err := c.Write(ctx, payload)
 		cancel()
 		if err != nil {
-			log.Printf("Forward error: %v", err)
+			log.Printf("forward error: %v", err)
 		}
 	}
+}
+
+// Add registers a client in its room and starts the room's signal worker on
+// first use. Returns the number of local clients in the room after the add.
+func (h *Hub) Add(c *Client) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	r := h.rooms[c.room]
+	if r == nil {
+		r = newRoom()
+		h.rooms[c.room] = r
+		go r.run()
+	}
+
+	r.mu.Lock()
+	r.clients[c] = struct{}{}
+	r.mu.Unlock()
+
+	return len(r.clients)
+}
+
+// Remove unregisters a client from its room and stops the room's signal
+// worker when no local clients remain.
+func (h *Hub) Remove(c *Client) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	r := h.rooms[c.room]
+	if r == nil {
+		return
+	}
+
+	r.mu.Lock()
+	delete(r.clients, c)
+	empty := len(r.clients) == 0
+	r.mu.Unlock()
+
+	if empty {
+		delete(h.rooms, c.room)
+		close(r.quit)
+	}
+}
+
+// publish sends a signal to the room's channel for fan-out to local clients.
+// senderID is the id of the originating client, or empty for server-generated
+// signals. The send is non-blocking: if the room is closing (channel full or
+// worker already exiting) the signal is dropped.
+func (h *Hub) publish(room, msgType string, data []byte, senderID string) {
+	h.mu.Lock()
+	r := h.rooms[room]
+	h.mu.Unlock()
+	if r == nil {
+		return
+	}
+
+	select {
+	case r.signals <- Signal{Sender: senderID, Type: msgType, Data: data}:
+	default:
+		log.Printf("publish: dropping signal for room %q (room closing)", room)
+	}
+}
+
+// forwardSignal builds the browser-facing WebSocket message from an internal
+// Signal. The signal already carries `type` at the top level, so we forward
+// only `Data` as the message data.
+func forwardSignal(sig Signal) ([]byte, error) {
+	return json.Marshal(Message{
+		Type: sig.Type,
+		Data: sig.Data,
+	})
 }
 
 func (c *Client) Write(ctx context.Context, data []byte) error {
@@ -224,8 +234,8 @@ func (h *Hub) HandleWebSocket(
 	// Tell this client that it has joined.
 	client.SendEvent("joined")
 
-	// Tell other clients about the new peer via NATS; tell this client that a
-	// peer is already present.
+	// Tell other clients about the new peer; tell this client that a peer is
+	// already present.
 	if count > 1 {
 		h.publish(client.room, "peer-joined", nil, client.id)
 		client.SendEvent("peer-present")
@@ -247,10 +257,6 @@ func (h *Hub) HandleWebSocket(
 
 		switch msg.Type {
 		case "offer", "answer", "candidate":
-			// Relay the inner payload only. `data` is the whole client
-			// message {type, data}; forwarding it would double-wrap the
-			// signal, so we send msg.Data so the receiver gets
-			// {type, data} exactly as the browser expects.
 			h.publish(client.room, msg.Type, msg.Data, client.id)
 
 		default:
@@ -260,14 +266,7 @@ func (h *Hub) HandleWebSocket(
 }
 
 func run() error {
-	ns, nc, err := NewEmbeddedNATS()
-	if err != nil {
-		return err
-	}
-	defer ns.Shutdown()
-	defer nc.Close()
-
-	hub := NewHub(nc)
+	hub := NewHub()
 
 	staticSub, err := StaticSub()
 	if err != nil {
@@ -290,4 +289,13 @@ func main() {
 	if err := run(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// newConnectionID returns a unique per-connection identifier.
+func newConnectionID() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b)
 }
