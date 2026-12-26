@@ -1,4 +1,4 @@
-package main
+package pubtxt
 
 import (
 	"io"
@@ -9,12 +9,7 @@ import (
 )
 
 func TestStaticContentServesEmbeddedAssets(t *testing.T) {
-	staticContent, err := StaticContent()
-	if err != nil {
-		t.Fatalf("StaticContent: %v", err)
-	}
-
-	srv := httptest.NewServer(http.FileServer(http.FS(staticContent)))
+	srv := httptest.NewServer(http.FileServer(http.FS(Content)))
 	defer srv.Close()
 
 	for _, path := range []string{"/index.html", "/app.js"} {
