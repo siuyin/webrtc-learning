@@ -103,39 +103,55 @@ Unlike `01-browser-hello`, where you copy-paste SDP blobs between tabs by hand, 
 - **Lifecycle events.** The server sends `joined`, `peer-joined`, `peer-present`, and `peer-left` so the UI can enable/disable **Create Offer** and show peer presence.
 - **WebSocket handling.** `sendSignal()` serializes `{ type, data }` JSON; read limit is 1 MiB; per-recipient writes have a 5-second timeout; errors are logged by the Go server.
 
-## Code flow in main.go
+## Code layout
 
-Both tabs load `static/app.js`; the Go side is a pure signaling relay with no WebRTC of its own.
+The signaling server is split into reusable, importable packages so external
+programs can reuse the pieces without depending on `main`:
+
+| Package | Import path | Purpose |
+|---|---|---|
+| `signal` | `webrtc-learning/02-signaling-go/signal` | Protocol types (`Message`, `Signal`, `ClientID`, `Room`, `MessageType`) and pure helpers (`Payload`, `IsRelay`). Dependency-free. |
+| `hub` | `webrtc-learning/02-signaling-go/hub` | Transport-neutral room fan-out: one buffered channel + worker goroutine per room, `Hub.Add`/`Remove`/`Publish`. No HTTP or WebSocket imports. |
+| `web` | `webrtc-learning/02-signaling-go/web` | HTTP/WebSocket adapter: `NewMux(hub, staticFS)` registers `/ws` (signaling) and `/` (static assets). |
+| root | `webrtc-learning/02-signaling-go` | `main.go` wires `hub.New()`, the embedded static FS, and `web.NewMux` together and serves `:8080`. `embed.go` holds `//go:embed static`. |
 
 | Component | File | Lines | Purpose |
 |---|---|---|---|
-| `MessageType` / event consts | main.go | 28–35 | Readable names for the protocol message types and lifecycle events. |
-| `Message` struct | main.go | 42–45 | JSON wire format: `{ type: string; data: json.RawMessage }`. |
-| `ClientID`, `Room` | main.go | 48–51 | Readable names for connection ids and room names. |
-| `Signal` | main.go | 55–59 | Internal signal routed within a room over a Go channel: `{ sender, type, data }`. |
-| `RoomClients`, `Rooms` | main.go | 62–65 | Readable types for the per-room client set and the rooms map. |
-| `Client` | main.go | 68–77 | Holds a WebSocket connection, its room, a unique `id`, and `writeMu`. |
-| `room` | main.go | 78–86 | Per-room state: client set, signal channel, and quit channel. |
-| `Hub` | main.go | 87–91 | Rooms map; one `room` (channel + worker goroutine) per room. |
-| `NewHub` | main.go | 93–95 | Constructor: empty rooms map. |
-| `newRoom` | main.go | 97–105 | Constructs a room with its signal channel and quit channel. |
-| `room.run` | main.go | 107–115 | Consumes signals from the room's channel until `quit` is closed. |
-| `room.forward` | main.go | 120–141 | Snapshots recipients (excluding sender) under the room lock, then writes outside the lock. |
-| `room.recipientsExcluding` | main.go | 143–153 | Returns a snapshot of room clients excluding the sender (caller holds `mu`). |
-| `Hub.Add` | main.go | 155–173 | Puts client into its room; starts the room's signal worker on first use; returns local room size. |
-| `Hub.Remove` | main.go | 175–197 | Deletes client from room; stops and deletes the room's worker when empty. |
-| `Hub.publish` | main.go | 199–215 | Sends a `Signal` to the room's channel for fan-out; non-blocking, drops if room is closing. |
-| `forwardSignal` | main.go | 217–224 | Builds the browser-facing `{type, data}` message from an internal `Signal`. |
-| `Client.Write` | main.go | 225–231 | Mutex-serialized `websocket.Write` of text frames. |
-| `Client.SendEvent` | main.go | 233–244 | Marshals and sends a server-generated event (`joined`, `peer-present`). |
-| `Hub.HandleWebSocket` | main.go | 246–299 | Validates room, accepts connection, sets read limit, adds client, sends `joined`/`peer-joined`/`peer-present`, then runs the read loop; deferred cleanup sends `peer-left`. |
-| `Hub.readLoop` | main.go | 300–323 | Reads messages until the connection closes, publishing `offer`/`answer`/`candidate` and ignoring other types. |
-| `run` | main.go | 324–342 | Builds the hub, embedded static FS, registers `/ws` and `/`, serves `:8080`. |
-| `main` | main.go | 344–348 | Calls `run()` and fatals on error. |
-| `newConnectionID` | main.go | 351–359 | Returns a unique per-connection identifier. |
-| `staticFS` / `StaticSub` | embed.go | 8–17 | `//go:embed static` and `fs.Sub(staticFS, "static")` for serving embedded assets. |
+| `main` | main.go | 6–20 | Wires hub, embedded static FS, and `web.NewMux`; serves `:8080`. `func main` is near the top of the file. |
+| `StaticContent` | embed.go | 8–17 | `//go:embed static` and `fs.Sub(staticFS, "static")` for serving embedded assets. |
+| `signal.Message`, `Signal`, `ClientID`, `Room`, `MessageType` | signal/signal.go | ~17–59 | Protocol wire format and internal signal routed within a room. |
+| `signal.Payload`, `signal.IsRelay` | signal/signal.go | ~62–82 | Converts a `Signal` to the browser-facing `{type, data}` message; classifies relayable types. |
+| `hub.Peer`, `hub.Hub`, `hub.New` | hub/hub.go | ~18–80 | Transport-neutral peer interface, hub constructor, `Add`/`Remove`/`Publish`. |
+| `hub.room.run`, `hub.room.forward` | hub/hub.go | ~28–67 | Per-room signal worker: consumes channel, snapshots recipients excluding sender, writes outside the lock. |
+| `web.NewMux` | web/web.go | ~45–57 | Builds `*http.ServeMux` registering `/ws` and `/`. |
+| `web.client`, `web.handleWebSocket`, `web.readLoop` | web/web.go | ~24–105 | WebSocket adapter implementing `hub.Peer`, room validation, lifecycle events, read loop. |
 
 Every hub method holds its mutex only while inspecting/mutating shared maps; WebSocket writes happen outside the lock to avoid holding `mu` across network I/O. Channel sends are non-blocking from the caller's perspective.
+
+## Example: reusing the packages
+
+```go
+package main
+
+import (
+	"log"
+	"net/http"
+
+	"webrtc-learning/02-signaling-go/hub"
+	"webrtc-learning/02-signaling-go/web"
+)
+
+func main() {
+	h := hub.New()
+	staticContent, err := StaticContent()
+	if err != nil {
+		log.Fatal(err)
+	}
+	mux := web.NewMux(h, staticContent)
+	log.Println("listening on :8080")
+	log.Fatal(http.ListenAndServe(":8080", mux))
+}
+```
 
 ## Code flow in static/app.js
 
